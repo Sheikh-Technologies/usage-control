@@ -527,158 +527,67 @@ final class UsageControlVM: ObservableObject {
 // MARK: - Compact Floating Bar View (580 x 40 — Single Crisp Line, Unslop)
 
 
-// MARK: - Provider Vector Logos (Retina-sharp, zero external network assets)
+// MARK: - Official Provider Logos (Bundled local Retina PNGs, dark/light aware, zero network)
 
 struct ProviderLogoView: View {
     let providerId: String
-    var size: CGFloat = 18
+    var isDark: Bool = true
+    var size: CGFloat = 20
 
-    private var key: String { providerId.lowercased() }
+    private var assetFilename: String? {
+        let key = providerId.lowercased()
+        if key.contains("gemini") || key.contains("antigravity") || key == "agy" {
+            return "antigravity.png"
+        } else if key.contains("claude") || key.contains("anthropic") {
+            return "claude.png"
+        } else if key.contains("openai") || key.contains("gpt") || key.contains("codex") {
+            return isDark ? "openai-dark.png" : "openai-light.png"
+        } else if key.contains("opencode") {
+            return isDark ? "opencode-dark.png" : "opencode-light.png"
+        } else if key.contains("openbot") {
+            return "openbot.png"
+        } else if key.contains("cursor") {
+            return isDark ? "cursor-dark.png" : "cursor-light.png"
+        } else if key.contains("copilot") {
+            return isDark ? "copilot-dark.png" : "copilot-light.png"
+        } else if key.contains("windsurf") {
+            return isDark ? "windsurf-dark.png" : "windsurf-light.png"
+        }
+        return nil
+    }
+
+    private func loadLogoImage() -> NSImage? {
+        guard let fname = assetFilename else { return nil }
+        if let res = Bundle.main.resourceURL?.appendingPathComponent("providers").appendingPathComponent(fname),
+           let img = NSImage(contentsOf: res) {
+            return img
+        }
+        let devPath = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("assets/providers")
+            .appendingPathComponent(fname)
+        return NSImage(contentsOf: devPath)
+    }
 
     var body: some View {
-        ZStack {
-            if key.contains("gemini") || key.contains("antigravity") || key == "agy" {
-                antigravityLogo
-            } else if key.contains("openai") || key.contains("gpt") || key.contains("codex") {
-                openaiLogo
-            } else if key.contains("claude") || key.contains("anthropic") {
-                claudeLogo
-            } else if key.contains("opencode") {
-                opencodeLogo
-            } else if key.contains("openbot") {
-                openbotLogo
-            } else if key.contains("cursor") {
-                monogramBadge("C", bg: Color(red: 0.14, green: 0.14, blue: 0.17), fg: .white)
-            } else if key.contains("copilot") {
-                monogramBadge("GH", bg: Color(red: 0.16, green: 0.20, blue: 0.28), fg: .white)
-            } else if key.contains("windsurf") {
-                monogramBadge("W", bg: Color(red: 0.06, green: 0.65, blue: 0.56), fg: .white)
-            } else {
-                let ch = String(providerId.prefix(1)).uppercased()
-                monogramBadge(ch.isEmpty ? "A" : ch, bg: Color.gray.opacity(0.35), fg: .white)
+        if let img = loadLogoImage() {
+            Image(nsImage: img)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+        } else {
+            let ch = String(providerId.prefix(1)).uppercased()
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(Color.gray.opacity(0.25))
+                Text(ch.isEmpty ? "A" : ch)
+                    .font(.system(size: size * 0.50, weight: .bold, design: .rounded))
+                    .foregroundColor(isDark ? .white : .black)
             }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-    }
-
-    // Antigravity geometric "A" arc mark (used for Gemini & Antigravity)
-    private var antigravityLogo: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.10, green: 0.14, blue: 0.28),
-                    Color(red: 0.16, green: 0.22, blue: 0.42)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            Canvas { ctx, sz in
-                let w = sz.width, h = sz.height
-                var arch = Path()
-                arch.move(to: CGPoint(x: w * 0.22, y: h * 0.78))
-                arch.addCurve(
-                    to: CGPoint(x: w * 0.50, y: h * 0.18),
-                    control1: CGPoint(x: w * 0.30, y: h * 0.48),
-                    control2: CGPoint(x: w * 0.41, y: h * 0.22)
-                )
-                arch.addCurve(
-                    to: CGPoint(x: w * 0.78, y: h * 0.78),
-                    control1: CGPoint(x: w * 0.59, y: h * 0.22),
-                    control2: CGPoint(x: w * 0.70, y: h * 0.48)
-                )
-                let grad = GraphicsContext.Shading.linearGradient(
-                    Gradient(colors: [
-                        Color(red: 0.26, green: 0.52, blue: 0.96),
-                        Color(red: 0.58, green: 0.42, blue: 0.98),
-                        Color(red: 0.20, green: 0.78, blue: 0.62)
-                    ]),
-                    startPoint: CGPoint(x: w * 0.2, y: h * 0.8),
-                    endPoint: CGPoint(x: w * 0.8, y: h * 0.2)
-                )
-                ctx.stroke(arch, with: grad, style: StrokeStyle(lineWidth: w * 0.15, lineCap: .round, lineJoin: .round))
-                let dotRect = CGRect(x: w * 0.43, y: h * 0.56, width: w * 0.14, height: h * 0.14)
-                ctx.fill(Path(ellipseIn: dotRect), with: .color(.white.opacity(0.95)))
-            }
-        }
-    }
-
-    // OpenAI / GPT geometric 6-petal rosette mark
-    private var openaiLogo: some View {
-        ZStack {
-            Color(red: 0.06, green: 0.64, blue: 0.50)
-            Canvas { ctx, sz in
-                let cx = sz.width / 2, cy = sz.height / 2
-                let r = sz.width * 0.26
-                let strokeW = sz.width * 0.085
-                for i in 0..<6 {
-                    let angle = Double(i) * (Double.pi / 3.0)
-                    let px = cx + CGFloat(cos(angle)) * (r * 0.52)
-                    let py = cy + CGFloat(sin(angle)) * (r * 0.52)
-                    let loop = Path(ellipseIn: CGRect(x: px - r * 0.68, y: py - r * 0.68, width: r * 1.36, height: r * 1.36))
-                    ctx.stroke(loop, with: .color(.white.opacity(0.95)), lineWidth: strokeW)
-                }
-            }
-        }
-    }
-
-    // Claude / Anthropic terracotta radial burst mark
-    private var claudeLogo: some View {
-        ZStack {
-            Color(red: 0.85, green: 0.47, blue: 0.34)
-            Canvas { ctx, sz in
-                let cx = sz.width / 2, cy = sz.height / 2
-                let outer = sz.width * 0.36
-                let inner = sz.width * 0.10
-                for i in 0..<10 {
-                    let a = Double(i) * (2.0 * Double.pi / 10.0) - Double.pi / 2.0
-                    var ray = Path()
-                    ray.move(to: CGPoint(x: cx + CGFloat(cos(a)) * inner, y: cy + CGFloat(sin(a)) * inner))
-                    ray.addLine(to: CGPoint(x: cx + CGFloat(cos(a)) * outer, y: cy + CGFloat(sin(a)) * outer))
-                    ctx.stroke(ray, with: .color(.white.opacity(0.96)), style: StrokeStyle(lineWidth: sz.width * 0.085, lineCap: .round))
-                }
-            }
-        }
-    }
-
-    // OpenCode geometric nested-frame mark
-    private var opencodeLogo: some View {
-        ZStack {
-            Color(red: 0.11, green: 0.12, blue: 0.15)
-            Canvas { ctx, sz in
-                let w = sz.width, h = sz.height
-                let outer = CGRect(x: w * 0.20, y: h * 0.20, width: w * 0.60, height: h * 0.60)
-                ctx.stroke(Path(roundedRect: outer, cornerRadius: w * 0.10), with: .color(.white.opacity(0.94)), lineWidth: w * 0.11)
-                let inner = CGRect(x: w * 0.40, y: h * 0.40, width: w * 0.20, height: h * 0.20)
-                ctx.fill(Path(roundedRect: inner, cornerRadius: w * 0.04), with: .color(.white.opacity(0.94)))
-            }
-        }
-    }
-
-    // OpenBot geometric visor mark
-    private var openbotLogo: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.18, green: 0.22, blue: 0.34), Color(red: 0.10, green: 0.12, blue: 0.20)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            Canvas { ctx, sz in
-                let w = sz.width, h = sz.height
-                let visor = CGRect(x: w * 0.18, y: h * 0.32, width: w * 0.64, height: h * 0.36)
-                ctx.stroke(Path(roundedRect: visor, cornerRadius: h * 0.18), with: .color(.white.opacity(0.92)), lineWidth: w * 0.09)
-                ctx.fill(Path(ellipseIn: CGRect(x: w * 0.31, y: h * 0.44, width: w * 0.12, height: h * 0.12)), with: .color(Color(red: 0.36, green: 0.85, blue: 0.98)))
-                ctx.fill(Path(ellipseIn: CGRect(x: w * 0.57, y: h * 0.44, width: w * 0.12, height: h * 0.12)), with: .color(Color(red: 0.36, green: 0.85, blue: 0.98)))
-            }
-        }
-    }
-
-    private func monogramBadge(_ text: String, bg: Color, fg: Color) -> some View {
-        ZStack {
-            bg
-            Text(text)
-                .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
-                .foregroundColor(fg)
+            .frame(width: size, height: size)
         }
     }
 }
@@ -702,22 +611,29 @@ struct CompactBarView: View {
 
     private var theme: UCTheme { UCTheme(isDark: isDark) }
 
-    private var activeSummary: String {
-        guard let p = vm.activeProvider else { return "Aucun fournisseur" }
-        let shortName = p.name.replacingOccurrences(of: "Google · ", with: "").replacingOccurrences(of: "Anthropic · ", with: "")
-        if let alert = vm.activeLowAlert {
-            return "\(shortName) \(alert.window ?? "5h") · \(Int(round(alert.remaining_pct ?? 0))) % rest."
-        }
-        if let qWin = p.windows?.first(where: { $0.is_quota == true }), let rem = qWin.remaining_pct {
-            return "\(shortName) \(qWin.label) · \(Int(round(rem))) % rest."
-        }
-        if let ctx = p.context_pct {
-            return "\(shortName) · Ctx \(Int(round(ctx))) %"
-        }
-        return "\(shortName) · Actif"
+    private var activeShortName: String {
+        guard let p = vm.activeProvider else { return "Aucun" }
+        return p.name
+            .replacingOccurrences(of: "Google · ", with: "")
+            .replacingOccurrences(of: "Anthropic · ", with: "")
+            .replacingOccurrences(of: " (AGY)", with: "")
     }
 
-    private var activeDotColor: Color {
+    private var activeMetricPill: (value: String, detail: String?) {
+        guard let p = vm.activeProvider else { return ("—", nil) }
+        if let alert = vm.activeLowAlert {
+            return ("\(Int(round(alert.remaining_pct ?? 0))) %", alert.window ?? "5h")
+        }
+        if let qWin = p.windows?.first(where: { $0.is_quota == true }), let rem = qWin.remaining_pct {
+            return ("\(Int(round(rem))) %", qWin.label)
+        }
+        if let ctx = p.context_pct {
+            return ("\(Int(round(ctx))) %", "Ctx")
+        }
+        return ("Actif", nil)
+    }
+
+    private var activeStatusColor: Color {
         if vm.activeLowAlert != nil { return theme.crimson }
         if let p = vm.activeProvider {
             if let qWin = p.windows?.first(where: { $0.is_quota == true }), let rem = qWin.remaining_pct {
@@ -732,25 +648,39 @@ struct CompactBarView: View {
     private var savingsLabel: String {
         let saved = vm.snapshot?.savings?.total_saved_tokens ?? 0
         let pct = vm.snapshot?.savings?.total_saved_pct ?? 0
-        if saved <= 0 { return "0 tok économisés" }
-        return "\(vm.formatK(saved)) tok économisés (-\(Int(round(pct))) %)"
+        if saved <= 0 { return "0 tok" }
+        return "-\(Int(round(pct))) % · \(vm.formatK(saved))"
     }
 
     var body: some View {
         let t = theme
+        let metric = activeMetricPill
+        let statusCol = activeStatusColor
         HStack(spacing: 10) {
-            // 1. Active AI Provider with its own logo (Antigravity for Gemini, OpenAI/GPT, Claude, OpenCode, etc.)
+            // 1. HERO: Official Active Provider Logo + Name + Dominant Remaining Quota Pill
             Button(action: onShowProviderMenu) {
-                HStack(spacing: 6) {
-                    ProviderLogoView(providerId: vm.activeProvider?.id ?? "gemini", size: 18)
-                    Circle()
-                        .fill(activeDotColor)
-                        .frame(width: 6, height: 6)
-                    Text(activeSummary)
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                HStack(spacing: 7) {
+                    ProviderLogoView(providerId: vm.activeProvider?.id ?? "gemini", isDark: isDark, size: 20)
+                    Text(activeShortName)
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(t.textPrimary)
                         .lineLimit(1)
                         .fixedSize()
+                    HStack(spacing: 3) {
+                        Text(metric.value)
+                            .font(.system(size: 12, weight: .bold).monospacedDigit())
+                            .foregroundColor(statusCol)
+                        if let det = metric.detail {
+                            Text(det)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(statusCol.opacity(0.78))
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(statusCol.opacity(isDark ? 0.16 : 0.12))
+                    .clipShape(Capsule())
+                    .fixedSize()
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(t.textMuted)
@@ -876,7 +806,7 @@ struct CompactBarView: View {
             .help("Ouvrir / fermer Usage-control")
         }
         .padding(.horizontal, 12)
-        .frame(height: 40)
+        .frame(height: 44)
         .background(
             LiquidGlassBackdrop(
                 cornerRadius: 13,
@@ -933,14 +863,23 @@ struct CockpitDrawerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
+            // Header with clear hierarchy: Title + Active Provider badge
             HStack(spacing: 8) {
                 Text("Usage-control")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(t.textPrimary)
-                Text("local · privé")
-                    .font(.system(size: 11))
-                    .foregroundColor(t.textMuted)
+                if let act = vm.activeProvider {
+                    HStack(spacing: 5) {
+                        ProviderLogoView(providerId: act.id, isDark: isDark, size: 14)
+                        Text(act.name.replacingOccurrences(of: "Google · ", with: "").replacingOccurrences(of: "Anthropic · ", with: ""))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(t.textSecondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(t.chipBg)
+                    .clipShape(Capsule())
+                }
                 Spacer()
                 Button(action: { vm.onSetAppearance?(vm.appearanceMode.next) }) {
                     HStack(spacing: 4) {
@@ -978,24 +917,25 @@ struct CockpitDrawerView: View {
             .padding(.top, 12)
             .padding(.bottom, 8)
 
-            // Flat underlined tabs
-            HStack(spacing: 18) {
+            // Clean segmented pill tabs
+            HStack(spacing: 4) {
                 ForEach(visibleTabs, id: \.0) { idx, title in
+                    let sel = vm.selectedTab == idx
                     Button(action: { vm.selectedTab = idx }) {
-                        VStack(spacing: 6) {
-                            Text(title)
-                                .font(.system(size: 12, weight: vm.selectedTab == idx ? .semibold : .regular))
-                                .foregroundColor(vm.selectedTab == idx ? t.textPrimary : t.textMuted)
-                            Rectangle()
-                                .fill(vm.selectedTab == idx ? t.textPrimary : Color.clear)
-                                .frame(height: 1.5)
-                        }
+                        Text(title)
+                            .font(.system(size: 11.5, weight: sel ? .semibold : .medium))
+                            .foregroundColor(sel ? t.textPrimary : t.textMuted)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(sel ? t.chipBgStrong : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
                 Spacer()
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
 
             Rectangle().fill(t.borderSubtle).frame(height: 1)
 
@@ -1243,19 +1183,18 @@ struct CockpitDrawerView: View {
     private func providerCard(_ p: SnapshotV4.ProviderInfo) -> some View {
         let isActive = p.is_active == true
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                ProviderLogoView(providerId: p.id, size: 18)
-                Circle()
-                    .fill(p.low_remaining_alert == true ? t.crimson : (isActive ? t.emerald : t.textMuted))
-                    .frame(width: 6, height: 6)
-                Text(p.name)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(t.textPrimary)
-                if let model = p.model, !model.isEmpty {
-                    Text(model)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(t.textMuted)
-                        .lineLimit(1)
+            HStack(spacing: 10) {
+                ProviderLogoView(providerId: p.id, isDark: isDark, size: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.name.replacingOccurrences(of: "Google · ", with: "").replacingOccurrences(of: "Anthropic · ", with: ""))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(t.textPrimary)
+                    if let model = p.model, !model.isEmpty {
+                        Text(model)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(t.textMuted)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer()
                 if isActive {
@@ -1591,7 +1530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var metricsTimer: Timer?
 
     private let bubbleWidth: CGFloat = 580
-    private let bubbleHeight: CGFloat = 40
+    private let bubbleHeight: CGFloat = 44
     private let drawerWidth: CGFloat = 580
     private let drawerHeight: CGFloat = 476
 
@@ -1714,9 +1653,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func loadMenuBarIcon() -> NSImage? {
+        if let url = Bundle.main.resourceURL?.appendingPathComponent("MenuBarIcon@2x.png"),
+           let img = NSImage(contentsOf: url) {
+            img.isTemplate = true
+            img.size = NSSize(width: 18, height: 18)
+            return img
+        }
         guard let url = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
               let img = NSImage(contentsOf: url) else { return nil }
-        img.size = NSSize(width: 17, height: 17)
+        img.size = NSSize(width: 18, height: 18)
         return img
     }
 

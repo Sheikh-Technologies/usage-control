@@ -42,6 +42,13 @@ cp "${SCRIPT_DIR}/usage_control.py" "${OUT_APP}/Contents/Resources/usage_control
 if [ -f "${SCRIPT_DIR}/assets/AppIcon.icns" ]; then
   cp "${SCRIPT_DIR}/assets/AppIcon.icns" "${OUT_APP}/Contents/Resources/AppIcon.icns"
 fi
+if [ -f "${SCRIPT_DIR}/assets/MenuBarIcon@2x.png" ]; then
+  cp "${SCRIPT_DIR}/assets/MenuBarIcon@2x.png" "${OUT_APP}/Contents/Resources/MenuBarIcon@2x.png"
+fi
+if [ -d "${SCRIPT_DIR}/assets/providers" ]; then
+  mkdir -p "${OUT_APP}/Contents/Resources/providers"
+  cp "${SCRIPT_DIR}/assets/providers/"*.png "${OUT_APP}/Contents/Resources/providers/"
+fi
 
 cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -52,8 +59,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.sheikhtechnologies.usage-control</string>
   <key>CFBundleName</key><string>Usage-control</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>4.2.3</string>
-  <key>CFBundleShortVersionString</key><string>4.2.3</string>
+  <key>CFBundleVersion</key><string>4.2.4</string>
+  <key>CFBundleShortVersionString</key><string>4.2.4</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
@@ -62,9 +69,12 @@ PLIST
 echo "3/3 Prêt : ${OUT_APP}"
 
 if [ "${DO_INSTALL}" = true ]; then
+  launchctl bootout "gui/$(id -u)/${LAUNCH_AGENT_LABEL}" 2>/dev/null || true
   pkill -x UsageControlBubble 2>/dev/null || true
+  sleep 0.3
   rm -rf "${INSTALL_APP}"
-  cp -R "${OUT_APP}" "${INSTALL_APP}"
+  ditto "${OUT_APP}" "${INSTALL_APP}"
+  xattr -dr com.apple.quarantine "${INSTALL_APP}" 2>/dev/null || true
   echo "Installé dans : ${INSTALL_APP}"
 fi
 

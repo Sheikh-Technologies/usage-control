@@ -1,8 +1,19 @@
-# Usage-control
+<p align="center">
+  <img src="./assets/app-icon.svg" alt="Sheikh Technologies — Usage-control" width="96" height="96" />
+</p>
 
-**Cockpit macOS natif (Liquid Glass adaptatif), 100 % local et open-source pour suivre vos quotas IA en temps réel, économiser des tokens et améliorer vos prompts.**
+<h1 align="center">Usage-control</h1>
 
-Signé **Sheikh Technologies** · Licence **Apache 2.0** · **Zéro télémétrie · Zéro cloud · Zéro prompt sauvegardé**.
+<p align="center">
+  <strong>by Sheikh Technologies</strong><br />
+  Cockpit macOS natif (Liquid Glass adaptatif), 100 % local et open-source pour suivre vos quotas IA en temps réel, économiser des tokens et améliorer vos prompts.
+</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-macOS_14%2B-black.svg" alt="Platform: macOS 14+" />
+  <img src="https://img.shields.io/badge/Privacy-100%25_Local_%C2%B7_0_Telemetry-2ea44f.svg" alt="100% Local" />
+</p>
 
 ---
 

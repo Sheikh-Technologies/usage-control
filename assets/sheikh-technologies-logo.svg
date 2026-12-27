@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="105 50 285 435" role="img" aria-label="Sheikh Technologies, monogramme argenté S">
+  <defs>
+  <linearGradient id="metal" x1="6%" y1="70%" x2="89%" y2="22%"><stop stop-color="#728296"/><stop offset=".09" stop-color="#F6F9FC"/><stop offset=".2" stop-color="#BBC8D7"/><stop offset=".35" stop-color="#142B42"/><stop offset=".5" stop-color="#F8FCFF"/><stop offset=".64" stop-color="#8D9FB3"/><stop offset=".8" stop-color="#1B2D43"/><stop offset="1" stop-color="#E7EFF9"/></linearGradient>
+  <linearGradient id="upper" x1="14%" y1="92%" x2="96%" y2="10%"><stop stop-color="#092035"/><stop offset=".26" stop-color="#C9D5E3"/><stop offset=".48" stop-color="#F9FDFF"/><stop offset=".7" stop-color="#9BAFC6"/><stop offset="1" stop-color="#344F71"/></linearGradient>
+  <linearGradient id="lower" x1="1%" y1="55%" x2="90%" y2="35%"><stop stop-color="#F7FCFF"/><stop offset=".21" stop-color="#AFBCD2"/><stop offset=".45" stop-color="#24374E"/><stop offset=".71" stop-color="#F6FAFE"/><stop offset="1" stop-color="#7B8EA7"/></linearGradient>
+  <linearGradient id="navy" x1="0%" y1="100%" x2="100%" y2="0%"><stop stop-color="#07121F"/><stop offset=".57" stop-color="#0A1A2F"/><stop offset="1" stop-color="#173453"/></linearGradient>
+</defs>
+  <g transform="translate(12 0)">
+  <path d="M367 65 C350 131 282 152 216 182 C158 209 148 230 193 252 C224 266 279 279 301 302 C340 343 296 366 235 407 L139 469 C149 414 190 383 250 350 C282 331 306 317 269 300 C238 286 183 275 160 247 C127 207 167 165 217 142 C279 112 335 86 367 65Z" fill="url(#metal)"/>
+  <path d="M367 65 C350 131 282 152 216 182 C158 209 148 230 193 252 C195 254 209 261 226 267 C175 260 145 244 149 217 C156 187 193 163 243 138 C286 115 337 89 367 65Z" fill="url(#upper)"/>
+  <path d="M139 469 C149 414 190 383 250 350 C282 331 306 317 269 300 C261 296 246 291 232 288 C271 295 320 307 315 338 C309 374 216 414 139 469Z" fill="url(#lower)"/>
+  <path d="M367 65 C336 87 282 111 222 143 C164 172 129 205 156 241 C182 274 231 277 275 296 C335 326 307 350 252 389 C209 420 168 448 139 469" fill="none" stroke="#F5FAFF" stroke-opacity=".75" stroke-width="2.4"/>
+  <path d="M139 469 C150 425 190 385 250 350 C281 331 310 318 274 300" fill="none" stroke="#ECF6FF" stroke-width="1.6" stroke-opacity=".9"/>
+</g>
+</svg>

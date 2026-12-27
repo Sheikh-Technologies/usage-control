@@ -16,8 +16,11 @@ swiftc -O \
   "${SCRIPT_DIR}/bubble/UsageControlBubble.swift" \
   -o "${OUT_APP}/Contents/MacOS/UsageControlBubble"
 
-echo "2/3 Empaquetage autonome (usage_control.py dans Contents/Resources/)..."
+echo "2/3 Empaquetage autonome (usage_control.py + icône Sheikh Technologies dans Contents/Resources/)..."
 cp "${SCRIPT_DIR}/usage_control.py" "${OUT_APP}/Contents/Resources/usage_control.py"
+if [ -f "${SCRIPT_DIR}/assets/AppIcon.icns" ]; then
+  cp "${SCRIPT_DIR}/assets/AppIcon.icns" "${OUT_APP}/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,6 +30,7 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>UsageControlBubble</string>
   <key>CFBundleIdentifier</key><string>dev.sheikhtechnologies.usage-control</string>
   <key>CFBundleName</key><string>Usage-control</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleVersion</key><string>4.1.0</string>
   <key>CFBundleShortVersionString</key><string>4.1.0</string>
   <key>LSUIElement</key><true/>

@@ -59,8 +59,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.sheikhtechnologies.usage-control</string>
   <key>CFBundleName</key><string>Usage-control</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>4.2.4</string>
-  <key>CFBundleShortVersionString</key><string>4.2.4</string>
+  <key>CFBundleVersion</key><string>4.3.1</string>
+  <key>CFBundleShortVersionString</key><string>4.3.1</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
@@ -74,6 +74,7 @@ if [ "${DO_INSTALL}" = true ]; then
   sleep 0.3
   rm -rf "${INSTALL_APP}"
   ditto "${OUT_APP}" "${INSTALL_APP}"
+  codesign --force --deep --sign - --identifier dev.sheikhtechnologies.usage-control "${INSTALL_APP}" 2>/dev/null || true
   xattr -dr com.apple.quarantine "${INSTALL_APP}" 2>/dev/null || true
   echo "Installé dans : ${INSTALL_APP}"
 fi

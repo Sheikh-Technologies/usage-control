@@ -1567,7 +1567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let bubbleHeight: CGFloat = 40
     private let drawerWidth: CGFloat = 580
     private let drawerHeight: CGFloat = 476
-    private let launchAgentLabel = "com.sheikhtechnologies.usagecontrol"
+    private let launchAgentLabel = "dev.sheikhtechnologies.usage-control"
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
@@ -2163,7 +2163,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var subroleObj: AnyObject?
         _ = AXUIElementCopyAttributeValue(axEl, kAXSubroleAttribute as CFString, &subroleObj)
         let subrole = (subroleObj as? String) ?? ""
-        let isInput = role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" || subrole == "AXTextArea"
+        var editableObj: AnyObject?
+        _ = AXUIElementCopyAttributeValue(axEl, "AXEditable" as CFString, &editableObj)
+        let isEditable = (editableObj as? Bool) == true
+        let isInput = role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox"
+            || subrole == "AXTextArea" || subrole == "AXContentEditable"
+            || (isEditable && role != "AXWebArea")
         guard isInput else { return nil }
 
         var posVal: AnyObject?; var sizeVal: AnyObject?
@@ -2173,7 +2178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var pt = CGPoint.zero; var sz = CGSize.zero
         AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
         AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-        guard sz.width > 160, sz.height > 20, sz.height < 280 else { return nil }
+        guard sz.width > 160, sz.height > 18, sz.height < 300 else { return nil }
         let rect = NSRect(x: pt.x, y: primaryHeight - pt.y - sz.height, width: sz.width, height: sz.height)
         // Ignore search bars or fields in the upper half of the window so the bar never jumps up.
         if let wr = winRect, rect.midY > wr.minY + wr.height * 0.48 {
@@ -2191,21 +2196,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var focused: AnyObject?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
            let el = focused {
-            if let rect = axRectIfComposer(el as! AXUIElement, primaryHeight: primaryHeight, winRect: winRect) {
+            let axEl = el as! AXUIElement
+            if let rect = axRectIfComposer(axEl, primaryHeight: primaryHeight, winRect: winRect) {
+                return rect
+            }
+            // Electron/WebView often focuses a text child inside the editable composer container
+            var parentObj: AnyObject?
+            if AXUIElementCopyAttributeValue(axEl, kAXParentAttribute as CFString, &parentObj) == .success,
+               let pEl = parentObj,
+               let rect = axRectIfComposer(pEl as! AXUIElement, primaryHeight: primaryHeight, winRect: winRect) {
                 return rect
             }
         }
         guard allowScan else { return nil }
 
-        // Shallow BFS on focused window to locate bottom-half text composer even before user clicks inside it
+        // Reverse-order DFS on focused window: chat composers live at the bottom (last children) of Electron/Web DOMs
         var winObj: AnyObject?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
               let winEl = winObj else { return nil }
-        var queue: [AXUIElement] = [winEl as! AXUIElement]
+        var stack: [AXUIElement] = [winEl as! AXUIElement]
         var visited = 0
         var best: NSRect?
-        while !queue.isEmpty && visited < 90 {
-            let cur = queue.removeFirst()
+        while !stack.isEmpty && visited < 120 {
+            let cur = stack.removeLast()
             visited += 1
             if let r = axRectIfComposer(cur, primaryHeight: primaryHeight, winRect: winRect) {
                 if best == nil || r.width > best!.width {
@@ -2215,8 +2228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var kidsObj: AnyObject?
             if AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute as CFString, &kidsObj) == .success,
                let kids = kidsObj as? [AXUIElement] {
-                for k in kids.prefix(18) {
-                    queue.append(k)
+                // Push last children last so LIFO stack explores the bottom of the DOM first
+                for k in kids.suffix(20) {
+                    stack.append(k)
                 }
             }
         }

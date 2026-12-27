@@ -31,8 +31,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.sheikhtechnologies.usage-control</string>
   <key>CFBundleName</key><string>Usage-control</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>4.1.0</string>
-  <key>CFBundleShortVersionString</key><string>4.1.0</string>
+  <key>CFBundleVersion</key><string>4.2.0</string>
+  <key>CFBundleShortVersionString</key><string>4.2.0</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>

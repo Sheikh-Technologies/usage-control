@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 *.pyo
 bubble/UsageControlBubble.app/
+dist/
 
 # Local runtime & legacy web prototypes (not part of open-source distribution)
 snapshot.js

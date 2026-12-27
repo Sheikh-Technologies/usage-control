@@ -99,14 +99,42 @@ Le moteur local applique 5 règles issues de la littérature d’ingénierie de 
 
 ---
 
-## Architecture & Vérification
+## Architecture, Benchmarks & Distribution
+
+### Benchmarks reproductibles (`bench/`)
+Exécuté hors ligne sur 30 prompts réalistes (`python3 bench/run_bench.py`, 0 réseau, 0 coût) — rapport complet dans [`bench/RESULTS.md`](./bench/RESULTS.md) :
+- **-63,2 % de bruit pur** (*-46,9 % net*) sur les prompts bruités / anti-patterns 2023.
+- **-35,6 % de bruit global** (*-10,1 % net* après structuration et ajout des critères de vérification).
+- **6/6 zéro gonflement** sur les prompts déjà propres.
+- **Latence locale :** P50 **`0,13 ms`** · P95 **`0,24 ms`**.
+
+### Détection multi-outils & extensions locales (`providers.d/`)
+- **4 sources principales détaillées :** OpenAI Codex, Anthropic Claude Code, OpenCode Go, Google Gemini.
+- **8 outils supplémentaires auto-détectés en local** *(0 secret lu)* : Cursor, Windsurf, GitHub Copilot, Antigravity (AGY), T3 Code, OpenBot, Aider, OpenRouter (présence variable d’environnement).
+- **Extensions déclaratives JSON :** déposez un fichier `*.json` dans `<data_dir>/providers.d/` (`~/Library/Application Support/UsageControl/providers.d/` sur macOS, `%APPDATA%\UsageControl\providers.d\` sur Windows, `~/.local/share/usagecontrol/providers.d/` sur Linux) pour suivre n’importe quel fournisseur sans exécution de code arbitraire.
+
+### Packaging `.dmg` & Homebrew Cask
+
+```bash
+# Construire le .dmg macOS + empreinte SHA-256
+./scripts/package-release.sh 4.2.0
+```
+
+La formule Homebrew Cask prête à l’emploi se trouve dans [`Casks/usage-control.rb`](./Casks/usage-control.rb).
 
 ```text
 usage-control/
 ├── bubble/
 │   └── UsageControlBubble.swift   # Interface macOS SwiftUI Liquid Glass adaptative
-├── usage_control.py               # Moteur local-first (détection, quotas, SQLite, CLI)
-├── test_usage.py                  # Suite de tests unitaires (Python unittest, 0 réseau)
+├── usage_control.py               # Moteur multi-OS local-first (détection, quotas, SQLite, Master Prompt)
+├── bench/
+│   ├── run_bench.py               # Benchmark reproductible Master Prompt (30 cas, 0 réseau)
+│   └── RESULTS.md                 # Résultats mesurés et reproductibles
+├── Casks/
+│   └── usage-control.rb           # Formule Homebrew Cask (macOS 14+)
+├── scripts/
+│   └── package-release.sh         # Générateur .dmg + SHA-256
+├── test_usage.py                  # Suite de tests unitaires (15 tests, 0 réseau)
 ├── install.sh                     # Compilateur & packager autonome (.app)
 ├── docs/
 │   ├── GUIDE.md                   # Guide d'utilisation et d'optimisation complet

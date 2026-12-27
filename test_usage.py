@@ -12,8 +12,11 @@ from usage_control import (
     claude_latest_usage,
     codex_latest_usage,
     compare,
+    detect_extra_providers,
     list_skills,
     load_config,
+    load_custom_provider_extensions,
+    optimize_prompt,
     prompt_savings_summary,
     record_prompt_stat,
     rtk_sqlite_breakdown,
@@ -195,6 +198,40 @@ class TestUsage(unittest.TestCase):
         self.assertNotIn('97,3', serialized)
         self.assertNotIn('95,2', serialized)
         self.assertNotIn('29,3', serialized)
+
+    def test_v42_extra_providers_and_json_extensions_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / '.cursor').mkdir()
+            (home / '.gemini/antigravity-acp').mkdir(parents=True)
+            extras = detect_extra_providers(home=home)
+            ids = {p['id'] for p in extras}
+            self.assertIn('cursor', ids)
+            self.assertIn('antigravity', ids)
+
+            ext_dir = home / 'providers.d'
+            ext_dir.mkdir()
+            (ext_dir / 'deepseek.json').write_text(
+                json.dumps({'id': 'deepseek', 'name': 'DeepSeek', 'plan': 'API', 'remaining_pct': 8.5, 'window_label': '24h'}),
+                encoding='utf-8',
+            )
+            customs = load_custom_provider_extensions(extensions_dir=ext_dir)
+            self.assertEqual(len(customs), 1)
+            self.assertEqual(customs[0]['id'], 'deepseek')
+            self.assertEqual(customs[0]['min_remaining_pct'], 8.5)
+            self.assertTrue(customs[0]['low_remaining_alert'])
+
+    def test_v42_optimize_prompt_reduces_noise_and_keeps_clean_zero_bloat(self):
+        noisy = "Bonjour ! Tu es un expert mondial en Python, pense étape par étape et s'il te plaît corrige le bug dans auth.py, merci d'avance !"
+        res = optimize_prompt(noisy)
+        self.assertLess(res['compact_tokens'], res['tokens_before'])
+        self.assertIn('Anti-patterns retirés', res['applied_rules'])
+        self.assertIn('Bruit retiré', res['applied_rules'])
+
+        clean = "Explique la différence entre Brier score et ECE."
+        res_clean = optimize_prompt(clean)
+        self.assertLessEqual(res_clean['tokens_after'], res_clean['tokens_before'])
+        self.assertEqual(res_clean['applied_rules'], ['Déjà optimal'])
 
 
 if __name__ == '__main__':

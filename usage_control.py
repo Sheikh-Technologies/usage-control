@@ -3,20 +3,35 @@ import argparse
 import datetime
 import http.server
 import json
+import math
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-DEFAULT_RTK_DB = Path.home() / 'Library/Application Support/rtk/history.db'
+
+def _platform_app_dir(app_name):
+    """Return OS-native user data directory (macOS, Windows, Linux)."""
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Application Support' / app_name
+    if sys.platform == 'win32':
+        base = os.environ.get('APPDATA') or os.environ.get('LOCALAPPDATA')
+        return (Path(base) if base else Path.home() / 'AppData/Roaming') / app_name
+    xdg = os.environ.get('XDG_DATA_HOME')
+    return (Path(xdg).expanduser() if xdg else Path.home() / '.local/share') / app_name.lower()
+
+
+DEFAULT_RTK_DB = _platform_app_dir('rtk') / 'history.db'
 
 
 def data_dir():
-    """Return local-first storage directory (0700) without ever storing prompt text or secrets."""
+    """Return local-first storage directory (0700) across macOS, Windows, and Linux."""
     override = os.environ.get('USAGE_CONTROL_DATA_DIR')
-    base = Path(override).expanduser() if override else Path.home() / 'Library/Application Support/UsageControl'
+    base = Path(override).expanduser() if override else _platform_app_dir('UsageControl')
     base.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(base, 0o700)
@@ -612,7 +627,370 @@ def gemini_local_usage(gemini_root=None):
     }
 
 
-def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto'):
+def _latest_mtime(paths_to_check):
+    latest = 0.0
+    found = False
+    for p in paths_to_check:
+        try:
+            if p.exists():
+                found = True
+                latest = max(latest, p.stat().st_mtime)
+        except OSError:
+            continue
+    return found, latest
+
+
+def detect_extra_providers(home=None):
+    """Detect additional local AI coding tools without reading any prompt text or secret."""
+    h = Path(home) if home else Path.home()
+    specs = [
+        (
+            'cursor',
+            'Cursor',
+            'IDE IA',
+            [
+                h / 'Library/Application Support/Cursor/User/globalStorage',
+                h / '.cursor',
+                h / '.config/Cursor',
+                h / 'AppData/Roaming/Cursor',
+            ],
+        ),
+        (
+            'windsurf',
+            'Windsurf',
+            'IDE IA',
+            [
+                h / 'Library/Application Support/Windsurf',
+                h / '.codeium/windsurf',
+                h / '.config/Windsurf',
+                h / 'AppData/Roaming/Windsurf',
+            ],
+        ),
+        (
+            'copilot',
+            'GitHub Copilot',
+            'Extension IDE / CLI',
+            [
+                h / '.config/github-copilot',
+                h / 'Library/Application Support/GitHub Copilot',
+                h / 'AppData/Local/github-copilot',
+            ],
+        ),
+        (
+            'antigravity',
+            'Antigravity (AGY)',
+            'Agent CLI / IDE',
+            [
+                h / '.gemini/antigravity-acp',
+                h / '.gemini/antigravity',
+            ],
+        ),
+        (
+            't3code',
+            'T3 Code',
+            'Client multi-agents',
+            [
+                h / 'Library/Application Support/T3 Code',
+                h / '.t3code',
+                Path('/Applications/T3 Code.app'),
+            ],
+        ),
+        (
+            'openbot',
+            'OpenBot',
+            'Orchestrateur local',
+            [
+                h / 'OpenBot',
+                h / 'Library/Application Support/OpenBot',
+            ],
+        ),
+        (
+            'aider',
+            'Aider',
+            'CLI Pair Programming',
+            [
+                h / '.aider.conf.yml',
+                h / '.aider.model.metadata.json',
+            ],
+        ),
+    ]
+    detected = []
+    for pid, name, plan, candidates in specs:
+        found, mtime = _latest_mtime(candidates)
+        if not found:
+            continue
+        detected.append({
+            'id': pid,
+            'name': name,
+            'plan': plan,
+            'model': 'Détecté en local',
+            'status': 'detected',
+            'last_activity_ts': float(mtime),
+            'windows': [{
+                'label': 'Local',
+                'detail': 'Présence locale détectée (quota cloud non exposé)',
+                'is_quota': False,
+                'source': 'Détection locale',
+                'low_alert': False,
+            }],
+            'context_used': None,
+            'context_window': None,
+            'context_pct': None,
+            'needs_compact': False,
+            'low_remaining_alert': False,
+            'min_remaining_pct': None,
+            'quota_source': 'Détecté en local (quota cloud non exposé)',
+        })
+
+    # Presence-only check for OpenRouter (never reads or stores the key value)
+    if os.environ.get('OPENROUTER_API_KEY'):
+        detected.append({
+            'id': 'openrouter',
+            'name': 'OpenRouter',
+            'plan': 'API Multi-modèles',
+            'model': 'BYOK configuré',
+            'status': 'detected',
+            'last_activity_ts': 0.0,
+            'windows': [{
+                'label': 'API',
+                'detail': 'Variable OPENROUTER_API_KEY détectée (solde non interrogé hors ligne)',
+                'is_quota': False,
+                'source': 'Environnement local',
+                'low_alert': False,
+            }],
+            'context_used': None,
+            'context_window': None,
+            'context_pct': None,
+            'needs_compact': False,
+            'low_remaining_alert': False,
+            'min_remaining_pct': None,
+            'quota_source': 'Environnement local (0 appel réseau)',
+        })
+    return detected
+
+
+def load_custom_provider_extensions(extensions_dir=None):
+    """Load declarative JSON provider extensions from <data_dir>/providers.d/*.json (no code execution)."""
+    ext_dir = Path(extensions_dir) if extensions_dir else (data_dir() / 'providers.d')
+    if not ext_dir.is_dir():
+        return []
+    custom = []
+    for fp in sorted(ext_dir.glob('*.json')):
+        try:
+            raw = json.loads(fp.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict):
+                continue
+            pid = str(raw.get('id') or fp.stem).strip()[:40]
+            name = str(raw.get('name') or pid).strip()[:60]
+            rem = raw.get('remaining_pct')
+            rem_f = max(0.0, min(100.0, float(rem))) if isinstance(rem, (int, float)) else None
+            win_label = str(raw.get('window_label') or '5h')[:16]
+            reset_in = str(raw.get('reset_in') or '')[:32]
+            low = (rem_f is not None and rem_f < 10.0)
+            windows = [{
+                'label': win_label,
+                'used_pct': round(100.0 - rem_f, 1) if rem_f is not None else None,
+                'remaining_pct': round(rem_f, 1) if rem_f is not None else None,
+                'reset_in': reset_in,
+                'is_quota': rem_f is not None,
+                'low_alert': low,
+                'source': 'Extension locale',
+            }]
+            custom.append({
+                'id': pid,
+                'name': name,
+                'plan': str(raw.get('plan') or 'Extension locale')[:40],
+                'model': str(raw.get('model') or '—')[:40],
+                'status': 'active',
+                'last_activity_ts': float(fp.stat().st_mtime),
+                'windows': windows,
+                'context_used': None,
+                'context_window': None,
+                'context_pct': None,
+                'needs_compact': False,
+                'low_remaining_alert': low,
+                'min_remaining_pct': round(rem_f, 1) if rem_f is not None else None,
+                'quota_source': str(raw.get('quota_source') or 'Extension locale (providers.d)')[:60],
+            })
+        except Exception:
+            continue
+    return custom
+
+
+# --- Master Prompt Engine (Python cross-platform mirror of Swift MasterPromptEngine) ---
+_MP_LEGACY_ANTI_PATTERNS = [
+    re.compile(r'\b(tu es un expert mondial(?: en [^,.;:\n]+)?)[,.;:\s]*', re.IGNORECASE),
+    re.compile(r'\b(tu es un expert(?: en [^,.;:\n]+)?)[,.;:\s]*', re.IGNORECASE),
+    re.compile(r'\b(agis comme un [^,.;:\n]+)[,.;:\s]*', re.IGNORECASE),
+    re.compile(r'\b(act as an? [^,.;:\n]+expert[^,.;:\n]*)[,.;:\s]*', re.IGNORECASE),
+    re.compile(r'\b(pense étape par étape|réfléchis étape par étape|think step by step|prends une grande inspiration|take a deep breath)(?:\s+et\b)?[,.;:!?\s]*', re.IGNORECASE),
+    re.compile(r'\b(sois extrêmement précis et rigoureux|ne fais aucune erreur)[,.;:\s]*', re.IGNORECASE),
+]
+
+_MP_FILLER_PATTERNS = [
+    re.compile(r'^(bonjour|bonsoir|salut|coucou|hello|hi|hey)[,!.\s]+', re.IGNORECASE),
+    re.compile(r"\b(s['’]il te pla[îi]t|s['’]il vous pla[îi]t|stp|svp|please)\b[,.;:!?\s]*", re.IGNORECASE),
+    re.compile(r"\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|est-ce que tu pourrais|peux-tu s['’]il te pla[îi]t|pourrais-tu)\b\s*", re.IGNORECASE),
+    re.compile(r'\b(can you please|could you please|i would really like you to|i want you to please)\b\s*', re.IGNORECASE),
+    re.compile(r"\b(n['’]h[ée]site pas [àa]|si possible|quand tu as le temps|merci d['’]avance|merci beaucoup|thanks in advance|thank you very much)\b[,.;:!?\s]*", re.IGNORECASE),
+    re.compile(r'\b(en fait|du coup|au final|vraiment|absolument|tout simplement)\b\s*', re.IGNORECASE),
+]
+
+_MP_ALLOWED_ACRONYMS = {
+    'API', 'SQL', 'UI', 'UX', 'RTK', 'SDE', 'JSON', 'CSS', 'HTML', 'CLI',
+    'MCP', 'AST', 'PDF', 'URL', 'HTTP', 'HTTPS', 'SSH', 'GO', 'CI', 'CD',
+    'PR', 'LLM', 'RAM', 'CPU', 'OK', 'TVA', 'AVS', 'LPP', 'USAM', 'DMG',
+    'OS', 'RGB', 'SVG', 'PNG', 'CSV', 'JWT', 'OAuth', 'SQLITE', 'TS', 'JS',
+}
+
+
+def est_tokens(text):
+    trimmed = (text or '').strip()
+    if not trimmed:
+        return 0
+    return max(1, math.ceil(len(trimmed) / 3.8))
+
+
+def detect_prompt_intent(text):
+    l = (text or '').lower()
+    if any(k in l for k in ('handoff', 'passation', 'reprise')):
+        return 'Handoff'
+    if any(k in l for k in ('bug', 'erreur', 'fix', 'corrig', 'cass')):
+        return 'Correctif'
+    if any(k in l for k in ('ui', 'ux', 'design', 'bouton', 'unslop', 'lisib')):
+        return 'UI / UX'
+    if any(k in l for k in ('audit', 'sécurit', 'securit', 'revue')):
+        return 'Audit'
+    if any(k in l for k in ('plan', 'architect', 'structure')):
+        return 'Architecture'
+    if any(k in l for k in ('crée', 'cree', 'ajoute', 'implément', 'implement', 'build')):
+        return 'Développement'
+    return 'Général'
+
+
+def optimize_prompt(raw):
+    """Local, deterministic Master Prompt optimizer (mirrors SwiftUI MasterPromptEngine)."""
+    trimmed = (raw or '').strip()
+    if not trimmed:
+        return {
+            'intent': 'Général',
+            'tokens_before': 0,
+            'tokens_after': 0,
+            'saved_tokens': 0,
+            'saved_pct': 0.0,
+            'compact_tokens': 0,
+            'compact_saved_pct': 0.0,
+            'applied_rules': [],
+            'rewritten': '',
+            'compact_only': '',
+        }
+
+    tokens_before = est_tokens(trimmed)
+    intent = detect_prompt_intent(trimmed)
+    rules = []
+    working = trimmed
+
+    removed_anti = False
+    for pat in _MP_LEGACY_ANTI_PATTERNS:
+        nxt = pat.sub('', working)
+        if nxt != working:
+            removed_anti = True
+            working = nxt
+    if removed_anti:
+        rules.append('Anti-patterns retirés')
+
+    removed_filler = False
+    for pat in _MP_FILLER_PATTERNS:
+        nxt = pat.sub('', working)
+        if nxt != working:
+            removed_filler = True
+            working = nxt
+    if removed_filler:
+        rules.append('Bruit retiré')
+
+    calmed_caps = False
+    out_lines = []
+    for raw_line in working.splitlines():
+        words = raw_line.split(' ')
+        norm_words = []
+        for w in words:
+            letters = ''.join(ch for ch in w if ch.isalpha())
+            if len(letters) >= 4 and letters == letters.upper() and letters not in _MP_ALLOWED_ACRONYMS:
+                calmed_caps = True
+                norm_words.append(w.lower())
+            else:
+                norm_words.append(w)
+        out_lines.append(' '.join(norm_words))
+    if calmed_caps:
+        working = '\n'.join(out_lines)
+        rules.append('Ton calibré')
+
+    seen = set()
+    clean_lines = []
+    removed_dup = False
+    for raw_line in working.splitlines():
+        line = ' '.join(raw_line.split()).strip(' ,;')
+        if not line:
+            continue
+        key = line.lower()
+        if key in seen:
+            removed_dup = True
+        else:
+            seen.add(key)
+            clean_lines.append(line)
+    if removed_dup:
+        rules.append('Doublons supprimés')
+
+    compact_only = '\n'.join(clean_lines)
+    lower = compact_only.lower()
+    has_verif = any(k in lower for k in ('test', 'vérif', 'verif', 'preuve', 'capture', 'diff'))
+
+    rewritten = compact_only
+    if len(clean_lines) >= 3:
+        head = clean_lines[0]
+        rest = '\n'.join(l if l.startswith('-') else f'- {l}' for l in clean_lines[1:])
+        rewritten = f'Objectif : {head}\nDétails :\n{rest}'
+        rules.append('Délimiteurs clairs')
+    elif clean_lines:
+        first = clean_lines[0]
+        capped = first[0].upper() + first[1:] if len(first) > 1 else first.upper()
+        rewritten = f'{capped}\n{clean_lines[1]}' if len(clean_lines) == 2 else capped
+
+    if not has_verif and tokens_before >= 18 and intent != 'Général':
+        check_map = {
+            'UI / UX': 'Vérification : capture avant/après et contraste vérifié.',
+            'Correctif': 'Vérification : tests ciblés passants + diff minimal.',
+            'Développement': 'Vérification : tests ciblés passants + diff minimal.',
+            'Audit': 'Vérification : séparer faits vérifiés et hypothèses.',
+        }
+        check_line = check_map.get(intent, 'Vérification : résultat concret et limites.')
+        rewritten += f'\n{check_line}'
+        rules.append('Critère vérifiable')
+
+    if not rules:
+        rules.append('Déjà optimal')
+
+    tokens_after = est_tokens(rewritten)
+    saved_tokens = tokens_before - tokens_after
+    saved_pct = round((saved_tokens / tokens_before) * 100.0, 1) if tokens_before > 0 else 0.0
+    compact_tokens = est_tokens(compact_only)
+    compact_saved_pct = round(((tokens_before - compact_tokens) / tokens_before) * 100.0, 1) if tokens_before > 0 else 0.0
+
+    return {
+        'intent': intent,
+        'tokens_before': tokens_before,
+        'tokens_after': tokens_after,
+        'saved_tokens': saved_tokens,
+        'saved_pct': saved_pct,
+        'compact_tokens': compact_tokens,
+        'compact_saved_pct': compact_saved_pct,
+        'applied_rules': rules,
+        'rewritten': rewritten,
+        'compact_only': compact_only,
+    }
+
+
+def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto', include_extras=True, extra_providers=None, custom_extensions=None):
     """Build clean list of real AI providers and resolve which one is currently active."""
     providers = []
 
@@ -678,7 +1056,21 @@ def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto'
     if gem:
         providers.append(gem)
 
-    # Resolve currently active provider: manual pin > most recent local activity
+    existing_ids = {p['id'] for p in providers}
+    if include_extras:
+        extras = extra_providers if extra_providers is not None else detect_extra_providers()
+        for ep in extras:
+            if ep['id'] not in existing_ids:
+                providers.append(ep)
+                existing_ids.add(ep['id'])
+
+    customs = custom_extensions if custom_extensions is not None else load_custom_provider_extensions()
+    for cp in customs:
+        if cp['id'] not in existing_ids:
+            providers.append(cp)
+            existing_ids.add(cp['id'])
+
+    # Resolve currently active provider: manual pin > most recent active primary session
     active_id = None
     active_mode = 'auto'
     if pinned_provider and pinned_provider != 'auto':
@@ -686,15 +1078,17 @@ def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto'
             active_id = pinned_provider
             active_mode = 'manual'
     if not active_id and providers:
-        best = max(providers, key=lambda p: float(p.get('last_activity_ts') or 0.0))
+        primary_active = [p for p in providers if p.get('status') == 'active']
+        pool = primary_active if primary_active else providers
+        best = max(pool, key=lambda p: float(p.get('last_activity_ts') or 0.0))
         active_id = best['id']
         active_mode = 'auto'
 
     for p in providers:
         p['is_active'] = (p['id'] == active_id)
 
-    # Sort so active provider always appears first
-    providers.sort(key=lambda p: (not p['is_active'], -float(p.get('last_activity_ts') or 0.0)))
+    # Sort: active first, then primary 'active' status, then most recent activity
+    providers.sort(key=lambda p: (not p['is_active'], p.get('status') != 'active', -float(p.get('last_activity_ts') or 0.0)))
     return providers, active_id, active_mode
 
 

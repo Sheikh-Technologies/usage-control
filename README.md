@@ -43,15 +43,24 @@ Contrairement aux outils réservés aux configurations complexes, **Usage-contro
 
 ---
 
-## Installation rapide (macOS)
+## Installation instantanée (macOS — zéro Terminal)
+
+1. Téléchargez **`UsageControl-v4.3.0-macos.dmg`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest).
+2. Ouvrez le `.dmg` et glissez **`Usage-control.app`** dans le dossier **Applications**.
+3. Ouvrez **Usage-control** *(au premier lancement sans certificat Apple payant : clic droit → **Ouvrir** une seule fois)*.
+4. **Vos abonnements IA sont détectés automatiquement** (OpenAI Codex, Claude Code, Google Gemini / Antigravity, OpenCode, Cursor, OpenBot, Copilot, Windsurf…) — zéro clé API, zéro mot de passe à saisir.
+5. Depuis l'icône dans la barre de menus macOS, cochez **« Démarrer avec le Mac »** en 1 clic et autorisez **Accessibilité** pour greffer la barre pile au-dessus de votre zone de texte.
+
+---
+
+## Installation développeur (depuis les sources)
 
 Prérequis : **macOS 14+** (recommandé macOS 15+), **Xcode Command Line Tools** (`swiftc`) et **Python 3** (inclus sur macOS).
 
 ```bash
 git clone https://github.com/Sheikh-Technologies/usage-control.git
 cd usage-control
-./install.sh
-open bubble/UsageControlBubble.app
+./install.sh --autostart
 ```
 
 Pour l’installer durablement dans `/Applications` :

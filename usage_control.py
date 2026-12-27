@@ -572,17 +572,31 @@ def opencode_windows_usage(db_path=None):
 
 
 def gemini_local_usage(gemini_root=None):
-    """Read-only local Gemini / Antigravity activity over 5h / 7j / 30j (zero prompts)."""
-    root = Path(gemini_root).expanduser() if gemini_root else Path.home() / '.gemini/antigravity-acp'
-    conv_dir = root / 'conversations'
-    brain_dir = root / 'brain'
-    oauth = root / 'antigravity-oauth-token'
-    if not root.is_dir():
+    """Read-only local Gemini / Antigravity activity over 5h / 7j / 30j across standard local dirs (zero prompts)."""
+    home_gemini = Path(gemini_root).expanduser() if gemini_root else Path.home() / '.gemini'
+    acp_root = home_gemini if (home_gemini / 'conversations').is_dir() else (home_gemini / 'antigravity-acp')
+    cli_root = home_gemini / 'antigravity-cli'
+    ide_root = home_gemini / 'antigravity-ide'
+    gemini_cli_tmp = home_gemini / 'tmp'
+    oauth_candidates = [
+        acp_root / 'antigravity-oauth-token',
+        home_gemini / 'oauth_creds.json',
+        home_gemini / 'settings.json',
+    ]
+    has_oauth = any(p.is_file() for p in oauth_candidates)
+    has_antigravity = any(p.is_dir() for p in (acp_root, cli_root, ide_root))
+    if not (has_oauth or has_antigravity or gemini_cli_tmp.is_dir()):
         return None
     now = time.time()
     counts = {'5h': 0, '7j': 0, '30j': 0}
     last_ts = 0.0
-    for scan_dir, count_sessions in ((conv_dir, True), (brain_dir, False)):
+    scan_targets = [
+        (acp_root / 'conversations', True),
+        (acp_root / 'brain', False),
+        (cli_root / 'conversations', True),
+        (gemini_cli_tmp, True),
+    ]
+    for scan_dir, count_sessions in scan_targets:
         if not scan_dir.is_dir():
             continue
         for p in scan_dir.iterdir():
@@ -608,22 +622,25 @@ def gemini_local_usage(gemini_root=None):
                     counts['7j'] += 1
                 if age_h <= 720:
                     counts['30j'] += 1
+    plan_label = 'Antigravity · OAuth actif' if (has_antigravity and has_oauth) else (
+        'Gemini CLI · OAuth actif' if has_oauth else 'Antigravity · Local'
+    )
     return {
         'id': 'gemini',
         'name': 'Google · Gemini',
-        'plan': 'OAuth actif' if oauth.is_file() else 'Local',
-        'model': 'Gemini',
-        'status': 'active' if (oauth.is_file() or last_ts > 0) else 'idle',
+        'plan': plan_label,
+        'model': 'Gemini · Antigravity' if has_antigravity else 'Gemini CLI',
+        'status': 'active' if (has_oauth or last_ts > 0) else 'idle',
         'last_activity_ts': last_ts,
         'windows': [
-            {'label': k, 'sessions': counts[k], 'is_quota': False, 'source': 'Usage local', 'low_alert': False}
+            {'label': k, 'sessions': counts[k], 'is_quota': False, 'source': 'Activité locale', 'low_alert': False}
             for k in ('5h', '7j', '30j')
         ],
         'context_pct': None,
         'needs_compact': False,
         'low_remaining_alert': False,
         'min_remaining_pct': None,
-        'quota_source': 'Usage local (quota serveur non exposé)',
+        'quota_source': 'Activité locale 5h/7j/30j · quota serveur Google non exposé sur disque',
     }
 
 
@@ -674,15 +691,6 @@ def detect_extra_providers(home=None):
                 h / '.config/github-copilot',
                 h / 'Library/Application Support/GitHub Copilot',
                 h / 'AppData/Local/github-copilot',
-            ],
-        ),
-        (
-            'antigravity',
-            'Antigravity (AGY)',
-            'Agent CLI / IDE',
-            [
-                h / '.gemini/antigravity-acp',
-                h / '.gemini/antigravity',
             ],
         ),
         (

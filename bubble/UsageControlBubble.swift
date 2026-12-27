@@ -630,6 +630,9 @@ struct CompactBarView: View {
         if let ctx = p.context_pct {
             return ("\(Int(round(ctx))) %", "Ctx")
         }
+        if let sessWin = p.windows?.first(where: { ($0.sessions ?? 0) > 0 }), let count = sessWin.sessions {
+            return ("\(count) sess", sessWin.label)
+        }
         return ("Actif", nil)
     }
 
@@ -806,17 +809,17 @@ struct CompactBarView: View {
             .help("Ouvrir / fermer Usage-control")
         }
         .padding(.horizontal, 12)
-        .frame(height: 44)
+        .frame(height: 40)
         .background(
             LiquidGlassBackdrop(
-                cornerRadius: 13,
+                cornerRadius: 11,
                 isDark: isDark,
                 alertStroke: vm.activeLowAlert != nil ? t.crimson : nil
             )
         )
         .preferredColorScheme(vm.appearanceMode.swiftUIScheme)
         .gesture(
-            DragGesture(minimumDistance: 3)
+            DragGesture(minimumDistance: 6)
                 .onChanged { _ in
                     let cur = NSEvent.mouseLocation
                     if let prev = lastDragScreen {
@@ -1151,7 +1154,10 @@ struct CockpitDrawerView: View {
     private var providersTab: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                let modeLabel = vm.snapshot?.active_provider_mode == "manual" ? "Fournisseur épinglé" : "Détection automatique du fournisseur actif"
+                let detectedCount = vm.snapshot?.providers?.count ?? 0
+                let modeLabel = vm.snapshot?.active_provider_mode == "manual"
+                    ? "Fournisseur épinglé · \(detectedCount) détectés"
+                    : "Détection auto · \(detectedCount) abonnements / outils"
                 Text(modeLabel)
                     .font(.system(size: 11.5))
                     .foregroundColor(t.textSecondary)
@@ -1168,6 +1174,34 @@ struct CockpitDrawerView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+
+            if !vm.hasAccessibility {
+                HStack(spacing: 8) {
+                    Image(systemName: "rectangle.and.text.magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundColor(t.amber)
+                    Text("Autorise Accessibilité pour greffer la barre pile au-dessus de la zone de texte.")
+                        .font(.system(size: 11))
+                        .foregroundColor(t.textSecondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button(action: { vm.onRequestAccessibility?() }) {
+                        Text("Activer")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(t.amber.opacity(0.18))
+                            .foregroundColor(t.amber)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(t.chipBg)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.amber.opacity(0.35), lineWidth: 0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             ScrollView {
@@ -1530,9 +1564,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var metricsTimer: Timer?
 
     private let bubbleWidth: CGFloat = 580
-    private let bubbleHeight: CGFloat = 44
+    private let bubbleHeight: CGFloat = 40
     private let drawerWidth: CGFloat = 580
     private let drawerHeight: CGFloat = 476
+    private let launchAgentLabel = "com.sheikhtechnologies.usagecontrol"
+    private var launchAgentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
+    }
+    private var isAutostartEnabled: Bool {
+        FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
 
     /// Self-contained resolution: Bundle Contents/Resources/usage_control.py first, then sibling dev fallback.
     private var resolvedScriptPath: String {
@@ -1732,13 +1774,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dn = NSMenuItem(title: "Descendre la barre (-12 px)", action: #selector(menuNudgeDown), keyEquivalent: "")
         dn.target = self
         menu.addItem(dn)
-        let rst = NSMenuItem(title: "Recentrer la position", action: #selector(menuResetOffset), keyEquivalent: "")
+        let rst = NSMenuItem(title: "Regreffer au-dessus du champ", action: #selector(menuResetOffset), keyEquivalent: "")
         rst.target = self
         menu.addItem(rst)
 
         menu.addItem(.separator())
+        let autoStartItem = NSMenuItem(
+            title: "Démarrer avec le Mac",
+            action: #selector(menuToggleAutostart),
+            keyEquivalent: ""
+        )
+        autoStartItem.state = isAutostartEnabled ? .on : .off
+        autoStartItem.target = self
+        menu.addItem(autoStartItem)
+
         let axItem = NSMenuItem(
-            title: AXIsProcessTrusted() ? "Envoi direct & suivi texte : Actif ✓" : "Activer envoi direct (Accessibilité)…",
+            title: AXIsProcessTrusted() ? "Greffage auto & envoi direct : Actif ✓" : "Activer le greffage auto (Accessibilité)…",
             action: #selector(menuRequestAX), keyEquivalent: ""
         )
         axItem.target = self
@@ -2010,32 +2061,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let winRect = mainWindowRect(pid: anchorPid, primaryHeight: primaryHeight)
 
-        if let axRect = focusedTextInputRect(pid: anchorPid, primaryHeight: primaryHeight, winRect: winRect) {
+        if let axRect = findComposerRect(pid: anchorPid, primaryHeight: primaryHeight, winRect: winRect, allowScan: lastInputRelativeAnchor[effectiveTarget] == nil) {
             bx = axRect.midX - bubbleWidth / 2.0 + ox
-            by = axRect.maxY + 4 + oy
+            by = axRect.maxY + 2 + oy
             if let wr = winRect {
+                bx = max(wr.minX + 10, min(bx, wr.maxX - bubbleWidth - 10))
                 lastInputRelativeAnchor[effectiveTarget] = (
                     dxCenter: axRect.midX - wr.midX,
-                    topFromWinBottom: max(36, min(axRect.maxY - wr.minY, 220))
+                    topFromWinBottom: max(40, min(axRect.maxY - wr.minY, 240))
                 )
             }
         } else if let wr = winRect {
             if let cached = lastInputRelativeAnchor[effectiveTarget] {
                 bx = wr.midX + cached.dxCenter - bubbleWidth / 2.0 + ox
-                by = wr.minY + cached.topFromWinBottom + 4 + oy
+                by = wr.minY + cached.topFromWinBottom + 2 + oy
             } else {
                 bx = wr.midX - bubbleWidth / 2.0 + ox
-                by = wr.minY + 86 + oy
+                by = wr.minY + 92 + oy
             }
+            bx = max(wr.minX + 10, min(bx, wr.maxX - bubbleWidth - 10))
         }
 
         let sf = screen.visibleFrame
         bx = max(sf.minX + 8, min(bx, sf.maxX - bubbleWidth - 8))
         by = max(sf.minY + 8, min(by, sf.maxY - bubbleHeight - 8))
 
-        bubblePanel.setFrame(NSRect(x: bx, y: by, width: bubbleWidth, height: bubbleHeight), display: true)
+        let cur = bubblePanel.frame
+        let movedEnough = abs(cur.origin.x - bx) >= 2.0 || abs(cur.origin.y - by) >= 2.0 || abs(cur.size.height - bubbleHeight) >= 1.0
+        if movedEnough || !bubblePanel.isVisible {
+            bubblePanel.setFrame(NSRect(x: bx, y: by, width: bubbleWidth, height: bubbleHeight), display: true)
+        }
         if !bubblePanel.isVisible { bubblePanel.orderFrontRegardless() }
         if vm.drawerOpen { positionDrawerAboveBubble() }
+    }
+
+    @objc private func menuToggleAutostart() {
+        let fm = FileManager.default
+        let plistURL = launchAgentURL
+        if isAutostartEnabled {
+            let unload = Process()
+            unload.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            unload.arguments = ["unload", plistURL.path]
+            try? unload.run()
+            unload.waitUntilExit()
+            try? fm.removeItem(at: plistURL)
+        } else {
+            let execPath = Bundle.main.executablePath ?? "/Applications/Usage-control.app/Contents/MacOS/UsageControlBubble"
+            let dir = plistURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+              <key>Label</key>
+              <string>\(launchAgentLabel)</string>
+              <key>ProgramArguments</key>
+              <array>
+                <string>\(execPath)</string>
+              </array>
+              <key>RunAtLoad</key>
+              <true/>
+              <key>KeepAlive</key>
+              <dict>
+                <key>SuccessfulExit</key>
+                <false/>
+              </dict>
+            </dict>
+            </plist>
+            """
+            try? plist.write(to: plistURL, atomically: true, encoding: .utf8)
+        }
+        rebuildStatusMenu()
     }
 
     private func mainWindowRect(pid: pid_t, primaryHeight: CGFloat) -> NSRect? {
@@ -2059,17 +2156,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return best
     }
 
-    private func focusedTextInputRect(pid: pid_t, primaryHeight: CGFloat, winRect: NSRect?) -> NSRect? {
-        guard AXIsProcessTrusted() else { return nil }
-        let appEl = AXUIElementCreateApplication(pid)
-        var focused: AnyObject?
-        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let el = focused else { return nil }
-        let axEl = el as! AXUIElement
+    private func axRectIfComposer(_ axEl: AXUIElement, primaryHeight: CGFloat, winRect: NSRect?) -> NSRect? {
         var roleObj: AnyObject?
         _ = AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj)
         let role = (roleObj as? String) ?? ""
-        guard role == "AXTextArea" || role == "AXTextField" else { return nil }
+        var subroleObj: AnyObject?
+        _ = AXUIElementCopyAttributeValue(axEl, kAXSubroleAttribute as CFString, &subroleObj)
+        let subrole = (subroleObj as? String) ?? ""
+        let isInput = role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" || subrole == "AXTextArea"
+        guard isInput else { return nil }
 
         var posVal: AnyObject?; var sizeVal: AnyObject?
         guard AXUIElementCopyAttributeValue(axEl, kAXPositionAttribute as CFString, &posVal) == .success,
@@ -2078,13 +2173,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var pt = CGPoint.zero; var sz = CGSize.zero
         AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
         AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-        guard sz.width > 120, sz.height > 20, sz.height < 260 else { return nil }
+        guard sz.width > 160, sz.height > 20, sz.height < 280 else { return nil }
         let rect = NSRect(x: pt.x, y: primaryHeight - pt.y - sz.height, width: sz.width, height: sz.height)
         // Ignore search bars or fields in the upper half of the window so the bar never jumps up.
-        if let wr = winRect, rect.midY > wr.minY + wr.height * 0.50 {
+        if let wr = winRect, rect.midY > wr.minY + wr.height * 0.48 {
             return nil
         }
         return rect
+    }
+
+    private func findComposerRect(pid: pid_t, primaryHeight: CGFloat, winRect: NSRect?, allowScan: Bool) -> NSRect? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        // Enable Chromium/Electron accessibility tree exposure cleanly (standard macOS AX attribute)
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
+        var focused: AnyObject?
+        if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+           let el = focused {
+            if let rect = axRectIfComposer(el as! AXUIElement, primaryHeight: primaryHeight, winRect: winRect) {
+                return rect
+            }
+        }
+        guard allowScan else { return nil }
+
+        // Shallow BFS on focused window to locate bottom-half text composer even before user clicks inside it
+        var winObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winEl = winObj else { return nil }
+        var queue: [AXUIElement] = [winEl as! AXUIElement]
+        var visited = 0
+        var best: NSRect?
+        while !queue.isEmpty && visited < 90 {
+            let cur = queue.removeFirst()
+            visited += 1
+            if let r = axRectIfComposer(cur, primaryHeight: primaryHeight, winRect: winRect) {
+                if best == nil || r.width > best!.width {
+                    best = r
+                }
+            }
+            var kidsObj: AnyObject?
+            if AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute as CFString, &kidsObj) == .success,
+               let kids = kidsObj as? [AXUIElement] {
+                for k in kids.prefix(18) {
+                    queue.append(k)
+                }
+            }
+        }
+        return best
     }
 
     private func refreshMetrics() {

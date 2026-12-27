@@ -48,7 +48,7 @@ Contrairement aux outils réservés aux configurations complexes, **Usage-contro
 Prérequis : **macOS 14+** (recommandé macOS 15+), **Xcode Command Line Tools** (`swiftc`) et **Python 3** (inclus sur macOS).
 
 ```bash
-git clone https://github.com/msheikhmohamud-svg/usage-control.git
+git clone https://github.com/Sheikh-Technologies/usage-control.git
 cd usage-control
 ./install.sh
 open bubble/UsageControlBubble.app

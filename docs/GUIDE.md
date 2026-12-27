@@ -8,7 +8,7 @@ Ce guide explique pas à pas comment installer **Usage-control**, comprendre cha
 
 ### Compilation locale autonome
 ```bash
-git clone https://github.com/msheikhmohamud-svg/usage-control.git
+git clone https://github.com/Sheikh-Technologies/usage-control.git
 cd usage-control
 ./install.sh
 open bubble/UsageControlBubble.app

@@ -464,7 +464,8 @@ final class UsageControlVM: ObservableObject {
     @Published var snapshot: SnapshotV4?
     @Published var drawerOpen: Bool = false
     @Published var selectedTab: Int = 0 // 0: Master Prompt, 1: Fournisseurs, 2: Économies, 3: Skills
-    @Published var targetAppName: String = UserDefaults.standard.string(forKey: "uc_target_app") ?? "OpenBot"
+    @Published var targetAppName: String = UserDefaults.standard.string(forKey: "uc_target_app") ?? "Auto (IA)"
+    @Published var activeHostAppName: String = "OpenBot"
     @Published var pinnedEverywhere: Bool = UserDefaults.standard.bool(forKey: "uc_pinned_everywhere")
     @Published var appearanceMode: AppearanceMode = AppearanceMode(rawValue: UserDefaults.standard.string(forKey: "uc_appearance_mode") ?? "auto") ?? .auto
     @Published var draftPrompt: String = ""
@@ -578,9 +579,31 @@ struct CompactBarView: View {
         return "\(vm.formatK(saved)) tok économisés (-\(Int(round(pct))) %)"
     }
 
+    private var brandIcon: NSImage? {
+        if let url = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return nil
+    }
+
     var body: some View {
         let t = theme
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
+            // 0. Sheikh Technologies emblem
+            if let icon = brandIcon {
+                Button(action: { vm.onToggleDrawer?() }) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 20, height: 20)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Usage-control · Sheikh Technologies")
+            }
+
             // 1. Active AI Provider (clickable to switch or set Auto)
             Button(action: onShowProviderMenu) {
                 HStack(spacing: 6) {
@@ -686,7 +709,7 @@ struct CompactBarView: View {
                     Image(systemName: "macwindow")
                         .font(.system(size: 10))
                         .foregroundColor(t.textMuted)
-                    Text(vm.targetAppName)
+                    Text(vm.targetAppName == "Auto (IA)" ? vm.activeHostAppName : vm.targetAppName)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(t.textSecondary)
                         .lineLimit(1)
@@ -1419,7 +1442,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let kOffsetXPrefix = "uc_offset_x_"
     private let kOffsetYPrefix = "uc_offset_y_"
 
+    private var effectiveTargetKey: String {
+        (vm.targetAppName == "Auto (IA)" || vm.targetAppName == "App active") ? vm.activeHostAppName : vm.targetAppName
+    }
+
     private var isHiddenByUser = false
+    private let autoAIApps = ["OpenBot", "Codex", "T3 Code", "T3", "Claude", "Cursor", "Antigravity", "Windsurf", "Terminal", "Warp", "Ghostty"]
     private var notifiedLowKeys = Set<String>()
     private var lastInputRelativeAnchor: [String: (dxCenter: CGFloat, topFromWinBottom: CGFloat)] = [:]
     private var positionTimer: Timer?
@@ -1498,8 +1526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             vm: vm,
             onDragDelta: { [weak self] dx, dy in
                 guard let self = self else { return }
-                let kx = self.kOffsetXPrefix + self.vm.targetAppName
-                let ky = self.kOffsetYPrefix + self.vm.targetAppName
+                let kx = self.kOffsetXPrefix + self.effectiveTargetKey
+                let ky = self.kOffsetYPrefix + self.effectiveTargetKey
                 self.defaults.set(self.defaults.double(forKey: kx) + Double(dx), forKey: kx)
                 self.defaults.set(self.defaults.double(forKey: ky) + Double(dy), forKey: ky)
                 self.updatePosition()
@@ -1548,12 +1576,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func loadMenuBarIcon() -> NSImage? {
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
+              let img = NSImage(contentsOf: url) else { return nil }
+        img.size = NSSize(width: 17, height: 17)
+        return img
+    }
+
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-            btn.title = "UC"
+            if let icon = loadMenuBarIcon() {
+                btn.image = icon
+                btn.imagePosition = .imageLeading
+                btn.title = ""
+            } else {
+                btn.title = "UC"
+            }
             btn.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
-            btn.toolTip = "Usage-control"
+            btn.toolTip = "Usage-control · Sheikh Technologies"
         }
         rebuildStatusMenu()
     }
@@ -1579,7 +1620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(pinItem)
 
         let appMenu = NSMenu()
-        for app in ["OpenBot", "Codex", "T3 Code", "Claude", "Cursor", "Terminal", "Warp", "Ghostty", "App active"] {
+        for app in ["Auto (IA)", "OpenBot", "Codex", "T3 Code", "Claude", "Cursor", "Antigravity", "Terminal", "Warp", "Ghostty", "App active"] {
             let mi = NSMenuItem(title: app, action: #selector(pickTargetApp(_:)), keyEquivalent: "")
             mi.representedObject = app
             mi.state = (vm.targetAppName == app) ? .on : .off
@@ -1674,7 +1715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(hdr)
         menu.addItem(.separator())
 
-        let presets = ["OpenBot", "Codex", "T3 Code", "Claude", "Cursor", "Terminal", "Warp", "Ghostty", "App active"]
+        let presets = ["Auto (IA)", "OpenBot", "Codex", "T3 Code", "Claude", "Cursor", "Antigravity", "Terminal", "Warp", "Ghostty", "App active"]
         for name in presets {
             let mi = NSMenuItem(title: name, action: #selector(pickTargetApp(_:)), keyEquivalent: "")
             mi.representedObject = name
@@ -1759,14 +1800,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func nudgeY(_ dy: CGFloat) {
-        let ky = kOffsetYPrefix + vm.targetAppName
+        let ky = kOffsetYPrefix + effectiveTargetKey
         defaults.set(defaults.double(forKey: ky) + Double(dy), forKey: ky)
         updatePosition()
     }
 
     private func resetOffset() {
-        defaults.set(0.0, forKey: kOffsetXPrefix + vm.targetAppName)
-        defaults.set(0.0, forKey: kOffsetYPrefix + vm.targetAppName)
+        defaults.set(0.0, forKey: kOffsetXPrefix + effectiveTargetKey)
+        defaults.set(0.0, forKey: kOffsetYPrefix + effectiveTargetKey)
         updatePosition()
     }
 
@@ -1812,7 +1853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             drawerPanel.orderOut(nil)
         }
 
-        let targetName = vm.targetAppName
+        let targetName = (vm.targetAppName == "Auto (IA)" || vm.targetAppName == "App active") ? vm.activeHostAppName : vm.targetAppName
         if let app = NSWorkspace.shared.runningApplications.first(where: {
             let n = ($0.localizedName ?? "").lowercased()
             return !n.isEmpty && (n == targetName.lowercased() || n.contains(targetName.lowercased()))
@@ -1856,6 +1897,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             matches = true
         } else if front.processIdentifier == myPid {
             matches = true
+        } else if target == "Auto (IA)" {
+            matches = autoAIApps.contains(where: { frontName.localizedCaseInsensitiveContains($0) })
         } else {
             matches = frontName.localizedCaseInsensitiveContains(target)
         }
@@ -1866,16 +1909,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        if front.processIdentifier != myPid && !frontName.isEmpty && vm.activeHostAppName != frontName {
+            vm.activeHostAppName = frontName
+        }
+        let effectiveTarget = (target == "Auto (IA)" || target == "App active") ? vm.activeHostAppName : target
+
         let screen = NSScreen.main ?? NSScreen.screens.first!
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
-        let ox = CGFloat(defaults.double(forKey: kOffsetXPrefix + target))
-        let oy = CGFloat(defaults.double(forKey: kOffsetYPrefix + target))
+        let ox = CGFloat(defaults.double(forKey: kOffsetXPrefix + effectiveTarget))
+        let oy = CGFloat(defaults.double(forKey: kOffsetYPrefix + effectiveTarget))
 
         var bx: CGFloat = screen.visibleFrame.midX - bubbleWidth / 2.0 + ox
         var by: CGFloat = screen.visibleFrame.minY + 86 + oy
 
         let anchorPid: pid_t = (front.processIdentifier == myPid)
-            ? (NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").localizedCaseInsensitiveContains(target) })?.processIdentifier ?? front.processIdentifier)
+            ? (NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").localizedCaseInsensitiveContains(effectiveTarget) })?.processIdentifier ?? front.processIdentifier)
             : front.processIdentifier
 
         let winRect = mainWindowRect(pid: anchorPid, primaryHeight: primaryHeight)
@@ -1884,13 +1932,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             bx = axRect.midX - bubbleWidth / 2.0 + ox
             by = axRect.maxY + 4 + oy
             if let wr = winRect {
-                lastInputRelativeAnchor[target] = (
+                lastInputRelativeAnchor[effectiveTarget] = (
                     dxCenter: axRect.midX - wr.midX,
                     topFromWinBottom: max(36, min(axRect.maxY - wr.minY, 220))
                 )
             }
         } else if let wr = winRect {
-            if let cached = lastInputRelativeAnchor[target] {
+            if let cached = lastInputRelativeAnchor[effectiveTarget] {
                 bx = wr.midX + cached.dxCenter - bubbleWidth / 2.0 + ox
                 by = wr.minY + cached.topFromWinBottom + 4 + oy
             } else {
@@ -1987,7 +2035,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     if let btn = self.statusItem.button {
                         let isLow = snap.alerts?.contains(where: { $0.is_active_provider == true }) == true
-                        btn.title = isLow ? "UC !" : "UC"
+                        if btn.image != nil {
+                            btn.title = isLow ? " !" : ""
+                        } else {
+                            btn.title = isLow ? "UC !" : "UC"
+                        }
                     }
                 }
             } catch {

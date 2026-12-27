@@ -1,0 +1,16 @@
+# Build artifacts & macOS metadata
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+bubble/UsageControlBubble.app/
+
+# Local runtime & legacy web prototypes (not part of open-source distribution)
+snapshot.js
+handoff.md
+Usage-control.html
+cockpit.html
+cockpit.py
+index.html
+app.css
+app.js

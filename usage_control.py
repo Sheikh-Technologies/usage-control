@@ -1,0 +1,1068 @@
+"""Usage-control (open-source, local-first). Privacy-safe AI quota, context, and token savings engine."""
+import argparse
+import datetime
+import http.server
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+DEFAULT_RTK_DB = Path.home() / 'Library/Application Support/rtk/history.db'
+
+
+def data_dir():
+    """Return local-first storage directory (0700) without ever storing prompt text or secrets."""
+    override = os.environ.get('USAGE_CONTROL_DATA_DIR')
+    base = Path(override).expanduser() if override else Path.home() / 'Library/Application Support/UsageControl'
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
+def config_path():
+    return data_dir() / 'config.json'
+
+
+def metrics_db_path():
+    return data_dir() / 'metrics.sqlite'
+
+
+DEFAULT_CONFIG = {
+    'pinned_provider': 'auto',
+    'alert_threshold_pct': 10.0,
+    'compact_threshold_pct': 75.0,
+    'provider_limits': {},
+}
+
+
+def load_config():
+    p = config_path()
+    cfg = dict(DEFAULT_CONFIG)
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(updates):
+    cfg = load_config()
+    cfg.update(updates)
+    p = config_path()
+    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return cfg
+
+
+def _init_metrics_db():
+    db = metrics_db_path()
+    con = sqlite3.connect(str(db), timeout=5.0)
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            active_provider TEXT,
+            provider_id TEXT NOT NULL,
+            window_label TEXT,
+            remaining_pct REAL,
+            used_value REAL,
+            source TEXT
+        )"""
+    )
+    con.execute(
+        """CREATE TABLE IF NOT EXISTS prompt_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            tokens_before INTEGER NOT NULL,
+            tokens_after INTEGER NOT NULL,
+            saved_tokens INTEGER NOT NULL,
+            saved_pct REAL NOT NULL,
+            intent TEXT
+        )"""
+    )
+    con.commit()
+    try:
+        os.chmod(db, 0o600)
+    except OSError:
+        pass
+    return con
+
+
+def record_prompt_stat(tokens_before, tokens_after, intent='Général'):
+    """Persist anonymous token counts only (never prompt text, never responses)."""
+    before = max(0, int(tokens_before))
+    after = max(0, int(tokens_after))
+    saved = max(0, before - after)
+    pct = round(100.0 * saved / before, 1) if before > 0 else 0.0
+    ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    con = _init_metrics_db()
+    try:
+        con.execute(
+            'INSERT INTO prompt_stats (ts, tokens_before, tokens_after, saved_tokens, saved_pct, intent) VALUES (?, ?, ?, ?, ?, ?)',
+            (ts, before, after, saved, pct, str(intent or 'Général')[:40]),
+        )
+        con.commit()
+    finally:
+        con.close()
+    return prompt_savings_summary()
+
+
+def prompt_savings_summary():
+    """Aggregate persisted Master Prompt token savings from metrics.sqlite."""
+    try:
+        con = _init_metrics_db()
+        try:
+            today = datetime.date.today().isoformat()
+            cnt, tot_b, tot_a, tot_s = con.execute(
+                'SELECT COUNT(*), COALESCE(SUM(tokens_before),0), COALESCE(SUM(tokens_after),0), COALESCE(SUM(saved_tokens),0) FROM prompt_stats'
+            ).fetchone()
+            day_cnt, day_b, day_s = con.execute(
+                'SELECT COUNT(*), COALESCE(SUM(tokens_before),0), COALESCE(SUM(saved_tokens),0) FROM prompt_stats WHERE ts LIKE ?',
+                (today + '%',),
+            ).fetchone()
+            return {
+                'count': int(cnt or 0),
+                'total_before': int(tot_b or 0),
+                'total_after': int(tot_a or 0),
+                'saved_tokens': int(tot_s or 0),
+                'saved_pct': round(100.0 * tot_s / tot_b, 1) if tot_b else 0.0,
+                'today_count': int(day_cnt or 0),
+                'today_before': int(day_b or 0),
+                'today_saved': int(day_s or 0),
+                'today_pct': round(100.0 * day_s / day_b, 1) if day_b else 0.0,
+                'source': 'Mesuré (Master Prompt local)',
+            }
+        finally:
+            con.close()
+    except Exception:
+        return {
+            'count': 0, 'total_before': 0, 'total_after': 0, 'saved_tokens': 0, 'saved_pct': 0.0,
+            'today_count': 0, 'today_before': 0, 'today_saved': 0, 'today_pct': 0.0,
+            'source': 'Mesuré (Master Prompt local)',
+        }
+
+
+def record_snapshot_if_due(active_provider_id, providers):
+    """Persist a lightweight snapshot at most once every 5 minutes (prunes >90d)."""
+    try:
+        con = _init_metrics_db()
+        try:
+            row = con.execute('SELECT ts FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+            now = datetime.datetime.now(datetime.timezone.utc)
+            if row and row[0]:
+                try:
+                    last = datetime.datetime.fromisoformat(row[0])
+                    if (now - last).total_seconds() < 300:
+                        return False
+                except ValueError:
+                    pass
+            ts = now.isoformat()
+            for p in providers:
+                wins = p.get('windows') or []
+                if wins:
+                    w = wins[0]
+                    con.execute(
+                        'INSERT INTO snapshots (ts, active_provider, provider_id, window_label, remaining_pct, used_value, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (ts, active_provider_id, p['id'], w.get('label'), w.get('remaining_pct'), w.get('used_pct') or w.get('sessions') or 0, w.get('source') or 'local'),
+                    )
+                else:
+                    con.execute(
+                        'INSERT INTO snapshots (ts, active_provider, provider_id, window_label, remaining_pct, used_value, source) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (ts, active_provider_id, p['id'], 'ctx', p.get('min_remaining_pct'), p.get('context_pct') or 0, 'local'),
+                    )
+            cutoff = (now - datetime.timedelta(days=90)).isoformat()
+            con.execute('DELETE FROM snapshots WHERE ts < ?', (cutoff,))
+            con.commit()
+            return True
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
+def storage_info():
+    """Return honest persistence status for UI display."""
+    db = metrics_db_path()
+    cfg = config_path()
+    snaps = 0
+    prompts = 0
+    if db.is_file():
+        try:
+            con = sqlite3.connect(str(db), timeout=2.0)
+            con.execute('PRAGMA query_only = ON')
+            snaps = int(con.execute('SELECT COUNT(*) FROM snapshots').fetchone()[0] or 0)
+            prompts = int(con.execute('SELECT COUNT(*) FROM prompt_stats').fetchone()[0] or 0)
+            con.close()
+        except Exception:
+            pass
+    return {
+        'dir': str(data_dir()),
+        'config_exists': cfg.is_file(),
+        'db_exists': db.is_file(),
+        'snapshots_count': snaps,
+        'prompts_count': prompts,
+        'privacy': 'Local uniquement (0700/0600) · zéro prompt ni secret enregistré',
+    }
+
+
+def run(*args, timeout=20):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=timeout).stdout
+
+
+def paths():
+    return sorted({str(Path(d, 'rtk').resolve()) for d in os.get_exec_path()
+                   if d and shutil.which('rtk', path=d)})
+
+
+def compare(raw, compact, expected):
+    if not raw or not expected or any(not h or h not in raw or h not in compact for h in expected):
+        raise ValueError('Identifiants absents, comparaison refusée')
+    return dict(raw_bytes=len(raw), filtered_bytes=len(compact),
+                reduction_percent=round(100 * (1 - len(compact) / len(raw)), 2),
+                checked_ids=len(expected))
+
+
+def rtk_sqlite_breakdown(db_path=None):
+    """Read-only breakdown of RTK history.db separating filtered commands from bypass/proxy."""
+    target = Path(db_path).expanduser() if db_path else DEFAULT_RTK_DB
+    if not target.is_file():
+        return None
+    con = sqlite3.connect(str(target), timeout=5.0)
+    con.execute('PRAGMA query_only = ON')
+    try:
+        cur = con.cursor()
+        tot_cnt = tot_in = tot_out = tot_sav = 0
+        flt_cnt = flt_in = flt_sav = 0
+        byp_cnt = byp_in = 0
+        today = datetime.date.today().isoformat()
+        day_cnt = day_in = day_sav = 0
+
+        for ts, rtk_cmd, inp, outp, sav in cur.execute(
+            'SELECT timestamp, rtk_cmd, input_tokens, output_tokens, saved_tokens FROM commands'
+        ):
+            inp = int(inp or 0)
+            outp = int(outp or 0)
+            sav = int(sav or 0)
+            cmd = rtk_cmd or ''
+            tot_cnt += 1
+            tot_in += inp
+            tot_out += outp
+            tot_sav += sav
+
+            if cmd.startswith('rtk bypass') or cmd.startswith('rtk proxy') or cmd.startswith('rtk:passthrough'):
+                byp_cnt += 1
+                byp_in += inp
+            else:
+                flt_cnt += 1
+                flt_in += inp
+                flt_sav += sav
+
+            if isinstance(ts, str) and ts.startswith(today):
+                day_cnt += 1
+                day_in += inp
+                day_sav += sav
+
+        return {
+            'total_commands': tot_cnt,
+            'total_input': tot_in,
+            'total_output': tot_out,
+            'total_saved': tot_sav,
+            'global_pct': round(100.0 * tot_sav / tot_in, 2) if tot_in else 0.0,
+            'filtered_commands': flt_cnt,
+            'filtered_input': flt_in,
+            'filtered_saved': flt_sav,
+            'filtered_pct': round(100.0 * flt_sav / flt_in, 2) if flt_in else 0.0,
+            'bypass_proxy_commands': byp_cnt,
+            'bypass_proxy_input': byp_in,
+            'bypass_proxy_pct': round(100.0 * byp_in / tot_in, 2) if tot_in else 0.0,
+            'today_date': today,
+            'today_commands': day_cnt,
+            'today_input': day_in,
+            'today_saved': day_sav,
+            'today_pct': round(100.0 * day_sav / day_in, 2) if day_in else 0.0,
+        }
+    finally:
+        con.close()
+
+
+def report(repo=None):
+    result = {'product': 'Usage-control', 'active_rtk_count': len(paths())}
+    if result['active_rtk_count'] != 1:
+        raise SystemExit('Vérifier les chemins RTK')
+    result['version'] = run('rtk', '--version').decode().strip()
+    summary = json.loads(run('rtk', 'gain', '-f', 'json'))['summary']
+    result['shell_estimates'] = {k: summary.get(k) for k in
+                                 ['total_commands', 'total_input', 'total_saved', 'oversized_excluded', 'avg_savings_pct']}
+    breakdown = rtk_sqlite_breakdown()
+    if breakdown:
+        result['rtk_breakdown'] = breakdown
+    if repo:
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            head = run('rtk', 'proxy', 'git', 'rev-parse', 'HEAD').decode().strip()
+            args = ['git', 'log', '-20', head]
+            ids = run('rtk', 'proxy', *args, '--format=%h').splitlines()
+            result['last_commit_ids'] = compare(run('rtk', 'proxy', *args), run('rtk', *args), ids)
+        finally:
+            os.chdir(orig_cwd)
+    return result
+
+
+def _fmt_reset(ts):
+    if not ts:
+        return None
+    try:
+        delta = int(ts) - int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        if delta <= 0:
+            return 'reset imminent'
+        hrs = delta // 3600
+        mins = (delta % 3600) // 60
+        if hrs >= 24:
+            days = hrs // 24
+            rem_h = hrs % 24
+            return f'reset {days}j {rem_h}h'
+        return f'reset {hrs}h {mins:02d}m' if hrs > 0 else f'reset {mins}m'
+    except Exception:
+        return None
+
+
+def _with_usage_metrics(entry, provider, alert_threshold=10.0, compact_threshold=75.0):
+    """Attach normalized context_pct, remaining_pct, needs_compact and low-quota alert."""
+    total = int(entry.get('input_tokens') or 0)
+    win = int(entry.get('context_window') or 200000)
+    if win <= 0:
+        win = 200000
+    if provider.startswith('Anthropic') and total > win:
+        win = 1000000
+    pct = round(min(100.0, 100.0 * total / win), 1)
+    rem = round(max(0.0, 100.0 - pct), 1)
+    entry['provider'] = provider
+    entry['total_tokens'] = total
+    entry['context_window'] = win
+    entry['context_pct'] = pct
+    entry['remaining_pct'] = rem
+    entry['needs_compact'] = pct >= compact_threshold
+    entry['low_remaining_alert'] = rem <= alert_threshold
+    return entry
+
+
+def codex_latest_usage(sessions_root=None):
+    """Return only model, token metadata and 5h/7d rate_limits from the newest usable Codex session."""
+    root = Path(sessions_root).expanduser() if sessions_root else Path.home() / '.codex/sessions'
+    if not root.is_dir():
+        raise FileNotFoundError('Dossier local des sessions Codex introuvable')
+    candidates = sorted(root.rglob('rollout-*.jsonl'), key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in candidates:
+        model = None
+        latest = None
+        latest_rl = None
+        mtime = path.stat().st_mtime
+        try:
+            with path.open(encoding='utf-8') as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, TypeError):
+                        continue
+                    payload = event.get('payload') or {}
+                    if event.get('type') == 'turn_context' and isinstance(payload.get('model'), str):
+                        model = payload['model']
+                    if event.get('type') != 'event_msg' or payload.get('type') != 'token_count':
+                        continue
+                    if isinstance(payload.get('rate_limits'), dict):
+                        latest_rl = payload['rate_limits']
+                    info = payload.get('info') or {}
+                    usage = info.get('last_token_usage') or {}
+                    input_tokens = usage.get('input_tokens')
+                    context_window = info.get('model_context_window')
+                    if model and isinstance(input_tokens, int) and isinstance(context_window, int) and context_window > 0:
+                        latest = {
+                            'schema_version': 'usage-control.codex.v1',
+                            'host': 'Codex',
+                            'source': 'Codex local session usage journal',
+                            'observed_at': event.get('timestamp'),
+                            'last_activity_ts': mtime,
+                            'model': model,
+                            'input_tokens': input_tokens,
+                            'cached_input_tokens': usage.get('cached_input_tokens'),
+                            'output_tokens': usage.get('output_tokens'),
+                            'context_window': context_window,
+                        }
+        except (OSError, UnicodeError):
+            continue
+        if latest:
+            if latest_rl:
+                latest['plan_type'] = latest_rl.get('plan_type') or 'plus'
+                windows = []
+                for key, default_label in (('primary', '5h'), ('secondary', '7j')):
+                    w = latest_rl.get(key)
+                    if isinstance(w, dict) and isinstance(w.get('used_percent'), (int, float)):
+                        used = round(float(w['used_percent']), 1)
+                        rem = round(max(0.0, 100.0 - used), 1)
+                        mins = int(w.get('window_minutes') or 0)
+                        lbl = '5h' if mins == 300 else ('7j' if mins == 10080 else default_label)
+                        windows.append({
+                            'label': lbl,
+                            'used_pct': used,
+                            'remaining_pct': rem,
+                            'reset_in': _fmt_reset(w.get('resets_at')),
+                            'is_quota': True,
+                            'source': 'Quota serveur',
+                            'low_alert': rem <= 10.0,
+                        })
+                latest['quota_windows'] = windows
+            return _with_usage_metrics(latest, 'OpenAI')
+    raise ValueError('Aucun relevé local récent avec modèle et fenêtre de contexte n’a été trouvé')
+
+
+def claude_latest_usage(projects_root=None):
+    """Return only model and token metadata from the newest usable Claude Code session."""
+    root = Path(projects_root).expanduser() if projects_root else Path.home() / '.claude/projects'
+    if not root.is_dir():
+        return None
+    candidates = sorted(root.rglob('*.jsonl'), key=lambda path: path.stat().st_mtime, reverse=True)[:40]
+    for path in candidates:
+        latest = None
+        mtime = path.stat().st_mtime
+        try:
+            with path.open(encoding='utf-8', errors='ignore') as stream:
+                for line in stream:
+                    if '"usage"' not in line or '"model"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, TypeError):
+                        continue
+                    msg = event.get('message') or {}
+                    model = msg.get('model')
+                    usage = msg.get('usage')
+                    if not isinstance(model, str) or model.startswith('<') or not isinstance(usage, dict):
+                        continue
+                    inp = usage.get('input_tokens')
+                    cache_read = usage.get('cache_read_input_tokens') or 0
+                    cache_create = usage.get('cache_creation_input_tokens') or 0
+                    outp = usage.get('output_tokens')
+                    if isinstance(inp, int) and (inp > 0 or cache_read > 0):
+                        total_in = inp + (cache_read if isinstance(cache_read, int) else 0) + (cache_create if isinstance(cache_create, int) else 0)
+                        latest = {
+                            'schema_version': 'usage-control.claude.v1',
+                            'host': 'Claude Code',
+                            'source': 'Claude Code local usage journal',
+                            'observed_at': event.get('timestamp'),
+                            'last_activity_ts': mtime,
+                            'model': model,
+                            'input_tokens': total_in,
+                            'cached_input_tokens': cache_read if isinstance(cache_read, int) else 0,
+                            'output_tokens': outp if isinstance(outp, int) else 0,
+                            'context_window': 200000,
+                        }
+        except (OSError, UnicodeError):
+            continue
+        if latest:
+            return _with_usage_metrics(latest, 'Anthropic · Claude')
+    return None
+
+
+def opencode_latest_usage(db_path=None):
+    """Read-only latest OpenCode session metadata (tokens + Code Mode sessions, zero prompts)."""
+    target = Path(db_path).expanduser() if db_path else Path.home() / '.local/share/opencode/opencode.db'
+    if not target.is_file():
+        return None
+    try:
+        con = sqlite3.connect(str(target), timeout=3.0)
+        con.execute('PRAGMA query_only = ON')
+        cur = con.cursor()
+        row = cur.execute(
+            """SELECT model, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, cost, time_updated
+               FROM session_v2
+               WHERE (tokens_input > 0 OR tokens_cache_read > 0)
+               ORDER BY time_updated DESC LIMIT 1"""
+        ).fetchone()
+        cm_count = cur.execute('SELECT COUNT(*) FROM codemode_repl_session').fetchone()[0]
+        con.close()
+        if not row:
+            return None
+        model, t_in, t_out, t_reas, t_cache, cost, t_upd = row
+        model_label = str(model or 'opencode')
+        if model_label.startswith('{'):
+            try:
+                m_obj = json.loads(model_label)
+                model_label = str(m_obj.get('id') or m_obj.get('model') or 'opencode')
+            except Exception:
+                pass
+        total_in = int(t_in or 0) + int(t_cache or 0)
+        last_ts = float(t_upd or 0) / 1000.0 if (t_upd and float(t_upd) > 1e11) else float(t_upd or 0)
+        entry = {
+            'schema_version': 'usage-control.opencode.v1',
+            'host': 'OpenCode',
+            'source': 'OpenCode local SQLite (read-only)',
+            'observed_at': str(t_upd or ''),
+            'last_activity_ts': last_ts,
+            'model': model_label,
+            'input_tokens': total_in,
+            'cached_input_tokens': int(t_cache or 0),
+            'output_tokens': int(t_out or 0) + int(t_reas or 0),
+            'cost_usd': round(float(cost or 0.0), 4),
+            'codemode_sessions': int(cm_count or 0),
+            'context_window': 200000,
+        }
+        return _with_usage_metrics(entry, 'OpenCode · Multi')
+    except Exception:
+        return None
+
+
+def opencode_windows_usage(db_path=None):
+    """Read-only 5h / 7d / 30d OpenCode Go usage metrics from opencode.db."""
+    target = Path(db_path).expanduser() if db_path else Path.home() / '.local/share/opencode/opencode.db'
+    if not target.is_file():
+        return []
+    try:
+        con = sqlite3.connect(str(target), timeout=3.0)
+        con.execute('PRAGMA query_only = ON')
+        cur = con.cursor()
+        now_ms = int(time.time() * 1000)
+        out = []
+        for label, hrs in (('5h', 5), ('7j', 168), ('30j', 720)):
+            since = now_ms - hrs * 3600 * 1000
+            cnt, toks, cost = cur.execute(
+                'SELECT COUNT(*), COALESCE(SUM(tokens_input+tokens_output+tokens_reasoning),0), COALESCE(SUM(cost),0) FROM session_v2 WHERE time_updated >= ?',
+                (since,),
+            ).fetchone()
+            out.append({
+                'label': label,
+                'sessions': int(cnt or 0),
+                'tokens': int(toks or 0),
+                'cost_usd': round(float(cost or 0.0), 2),
+                'is_quota': False,
+                'source': 'Usage local',
+                'low_alert': False,
+            })
+        con.close()
+        return out
+    except Exception:
+        return []
+
+
+def gemini_local_usage(gemini_root=None):
+    """Read-only local Gemini / Antigravity activity over 5h / 7j / 30j (zero prompts)."""
+    root = Path(gemini_root).expanduser() if gemini_root else Path.home() / '.gemini/antigravity-acp'
+    conv_dir = root / 'conversations'
+    brain_dir = root / 'brain'
+    oauth = root / 'antigravity-oauth-token'
+    if not root.is_dir():
+        return None
+    now = time.time()
+    counts = {'5h': 0, '7j': 0, '30j': 0}
+    last_ts = 0.0
+    for scan_dir, count_sessions in ((conv_dir, True), (brain_dir, False)):
+        if not scan_dir.is_dir():
+            continue
+        for p in scan_dir.iterdir():
+            try:
+                mt = p.stat().st_mtime
+                if p.is_dir():
+                    for sub in p.iterdir():
+                        try:
+                            smt = sub.stat().st_mtime
+                            if smt > mt:
+                                mt = smt
+                        except OSError:
+                            pass
+            except OSError:
+                continue
+            if mt > last_ts:
+                last_ts = mt
+            if count_sessions:
+                age_h = (now - mt) / 3600.0
+                if age_h <= 5:
+                    counts['5h'] += 1
+                if age_h <= 168:
+                    counts['7j'] += 1
+                if age_h <= 720:
+                    counts['30j'] += 1
+    return {
+        'id': 'gemini',
+        'name': 'Google · Gemini',
+        'plan': 'OAuth actif' if oauth.is_file() else 'Local',
+        'model': 'Gemini',
+        'status': 'active' if (oauth.is_file() or last_ts > 0) else 'idle',
+        'last_activity_ts': last_ts,
+        'windows': [
+            {'label': k, 'sessions': counts[k], 'is_quota': False, 'source': 'Usage local', 'low_alert': False}
+            for k in ('5h', '7j', '30j')
+        ],
+        'context_pct': None,
+        'needs_compact': False,
+        'low_remaining_alert': False,
+        'min_remaining_pct': None,
+        'quota_source': 'Usage local (quota serveur non exposé)',
+    }
+
+
+def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto'):
+    """Build clean list of real AI providers and resolve which one is currently active."""
+    providers = []
+
+    if codex:
+        q_wins = codex.get('quota_windows') or []
+        min_rem = min([w['remaining_pct'] for w in q_wins if w.get('is_quota')], default=codex.get('remaining_pct'))
+        low_alert = any(w.get('low_alert') for w in q_wins)
+        providers.append({
+            'id': 'openai',
+            'name': 'OpenAI',
+            'plan': f"Codex · {codex.get('plan_type', 'Plus')}",
+            'model': codex.get('model'),
+            'status': 'active',
+            'last_activity_ts': float(codex.get('last_activity_ts') or 0.0),
+            'windows': q_wins,
+            'context_used': codex.get('total_tokens'),
+            'context_window': codex.get('context_window'),
+            'context_pct': codex.get('context_pct'),
+            'needs_compact': bool(codex.get('needs_compact')),
+            'low_remaining_alert': low_alert,
+            'min_remaining_pct': min_rem,
+            'quota_source': 'Quota serveur (5h / 7j)',
+        })
+
+    if claude:
+        providers.append({
+            'id': 'claude',
+            'name': 'Anthropic · Claude',
+            'plan': 'Claude Code',
+            'model': claude.get('model'),
+            'status': 'active',
+            'last_activity_ts': float(claude.get('last_activity_ts') or 0.0),
+            'windows': [{'label': '5h', 'detail': 'Quota serveur non exposé en local', 'is_quota': False, 'source': 'Contexte local', 'low_alert': False}],
+            'context_used': claude.get('total_tokens'),
+            'context_window': claude.get('context_window'),
+            'context_pct': claude.get('context_pct'),
+            'needs_compact': bool(claude.get('needs_compact')),
+            'low_remaining_alert': False,
+            'min_remaining_pct': claude.get('remaining_pct'),
+            'quota_source': 'Contexte local (quota cloud non exposé)',
+        })
+
+    oc_wins = opencode_windows_usage() if opencode is not None else []
+    if opencode or oc_wins:
+        providers.append({
+            'id': 'opencode',
+            'name': 'OpenCode Go',
+            'plan': 'Multi-modèles',
+            'model': opencode.get('model') if opencode else '—',
+            'status': 'active',
+            'last_activity_ts': float((opencode or {}).get('last_activity_ts') or 0.0),
+            'windows': oc_wins,
+            'context_used': opencode.get('total_tokens') if opencode else None,
+            'context_window': opencode.get('context_window') if opencode else None,
+            'context_pct': None,
+            'needs_compact': False,
+            'low_remaining_alert': False,
+            'min_remaining_pct': None,
+            'quota_source': 'Usage local (5h / 7j / 30j)',
+        })
+
+    gem = gemini if gemini is not None else gemini_local_usage()
+    if gem:
+        providers.append(gem)
+
+    # Resolve currently active provider: manual pin > most recent local activity
+    active_id = None
+    active_mode = 'auto'
+    if pinned_provider and pinned_provider != 'auto':
+        if any(p['id'] == pinned_provider for p in providers):
+            active_id = pinned_provider
+            active_mode = 'manual'
+    if not active_id and providers:
+        best = max(providers, key=lambda p: float(p.get('last_activity_ts') or 0.0))
+        active_id = best['id']
+        active_mode = 'auto'
+
+    for p in providers:
+        p['is_active'] = (p['id'] == active_id)
+
+    # Sort so active provider always appears first
+    providers.sort(key=lambda p: (not p['is_active'], -float(p.get('last_activity_ts') or 0.0)))
+    return providers, active_id, active_mode
+
+
+def last_team_run():
+    p = Path.home() / '.local/state/sheikh-opt/last-run.json'
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+
+
+def list_skills():
+    """List local skills across ~/.agents/skills and ~/.claude/skills with real enabled/disabled state."""
+    roots = [
+        ('agents', Path.home() / '.agents/skills'),
+        ('claude', Path.home() / '.claude/skills'),
+    ]
+    seen = {}
+    for source, root in roots:
+        if not root.is_dir():
+            continue
+        disabled_dir = root / '.disabled'
+        for entry in sorted(root.iterdir(), key=lambda x: x.name.lower()):
+            if entry.name.startswith('.'):
+                continue
+            if entry.is_dir() or entry.is_symlink():
+                if entry.name not in seen:
+                    seen[entry.name] = {'name': entry.name, 'source': source, 'enabled': True, 'path': str(entry)}
+        if disabled_dir.is_dir():
+            for entry in sorted(disabled_dir.iterdir(), key=lambda x: x.name.lower()):
+                if entry.name.startswith('.'):
+                    continue
+                if entry.is_dir() or entry.is_symlink():
+                    if entry.name not in seen:
+                        seen[entry.name] = {'name': entry.name, 'source': source, 'enabled': False, 'path': str(entry)}
+    return sorted(seen.values(), key=lambda s: (not s['enabled'], s['name'].lower()))
+
+
+def toggle_skill(name):
+    """Reversibly enable/disable a skill across local skill directories using .disabled/."""
+    if not name or '/' in name or '..' in name or name.startswith('.'):
+        raise ValueError('Nom de skill invalide')
+    roots = [Path.home() / '.agents/skills', Path.home() / '.claude/skills']
+    new_state = None
+    touched = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        active_p = root / name
+        disabled_dir = root / '.disabled'
+        disabled_p = disabled_dir / name
+        if active_p.exists() or active_p.is_symlink():
+            disabled_dir.mkdir(exist_ok=True)
+            active_p.rename(disabled_p)
+            new_state = False
+            touched.append(str(disabled_p))
+        elif disabled_p.exists() or disabled_p.is_symlink():
+            disabled_p.rename(active_p)
+            new_state = True
+            touched.append(str(active_p))
+    if new_state is None:
+        raise FileNotFoundError(f'Skill introuvable: {name}')
+    return {'name': name, 'enabled': new_state, 'touched': touched}
+
+
+def team_status():
+    """Detect real local status of optional token-saving accelerators (generic, zero hardcoded claims)."""
+    home = Path.home()
+    rtk_bin = shutil.which('rtk') or (str(home / '.local/bin/rtk') if (home / '.local/bin/rtk').is_file() else None)
+    rtk_ver = None
+    if rtk_bin:
+        try:
+            rtk_ver = run(rtk_bin, '--version', timeout=5).decode().strip()
+        except Exception:
+            rtk_ver = 'installé'
+
+    graphify_bin = (
+        shutil.which('sheikh-graphify')
+        or shutil.which('graphify')
+        or (str(home / '.local/bin/sheikh-graphify') if (home / '.local/bin/sheikh-graphify').is_file() else None)
+    )
+    repomix_bin = (
+        shutil.which('sheikh-repomix')
+        or shutil.which('repomix')
+        or (str(home / '.local/bin/sheikh-repomix') if (home / '.local/bin/sheikh-repomix').is_file() else None)
+    )
+    repomix_ver = None
+    if repomix_bin:
+        try:
+            repomix_ver = run(repomix_bin, '--version', timeout=10).decode().strip()
+        except Exception:
+            repomix_ver = 'installé'
+
+    opencode_bin = shutil.which('opencode')
+    cf_configured = False
+    for cfg in (home / '.codex/config.toml', home / '.gemini/settings.json'):
+        if cfg.is_file():
+            try:
+                if 'cloudflare' in cfg.read_text(encoding='utf-8', errors='ignore').lower():
+                    cf_configured = True
+                    break
+            except OSError:
+                pass
+
+    return {
+        'rtk': {
+            'status': 'active' if rtk_bin else 'optional',
+            'version': rtk_ver or 'non installé',
+            'path': rtk_bin,
+            'benefit': 'Compresse les sorties shell/git/tests avant qu’elles n’entrent dans le contexte.',
+            'install_cmd': 'brew install rtk-ai/tap/rtk',
+        },
+        'code_mode': {
+            'status': 'active' if (cf_configured or opencode_bin) else 'optional',
+            'version': 'OpenCode + Cloudflare MCP' if (cf_configured and opencode_bin) else ('Cloudflare MCP' if cf_configured else ('OpenCode' if opencode_bin else 'non installé')),
+            'path': opencode_bin,
+            'benefit': 'Exécute les lots d’appels API dans un bac à sable et ne renvoie que le résultat filtré.',
+            'install_cmd': 'brew install opencode',
+        },
+        'graphify': {
+            'status': 'active' if graphify_bin else 'optional',
+            'version': 'AST local (0 LLM)' if graphify_bin else 'non installé',
+            'path': graphify_bin,
+            'benefit': 'Cartographie l’architecture d’un dépôt localement sans lire tous les fichiers.',
+            'install_cmd': 'uv tool install graphifyy',
+        },
+        'repomix': {
+            'status': 'active' if repomix_bin else 'optional',
+            'version': f'{repomix_ver}' if repomix_ver else 'non installé',
+            'path': repomix_bin,
+            'benefit': 'Empaquette un dépôt proprement avec contrôle Secretlint avant analyse.',
+            'install_cmd': 'npm i -g repomix',
+        },
+    }
+
+
+def build_accelerators(team, rtk_bd, oc_latest):
+    """Build honest, user-friendly optional accelerators list (0 hardcoded fake percentages)."""
+    rtk_installed = team['rtk']['status'] == 'active'
+    rtk_saved = int((rtk_bd or {}).get('total_saved') or 0)
+    rtk_pct = float((rtk_bd or {}).get('filtered_pct') or 0.0)
+    cm_sessions = int((oc_latest or {}).get('codemode_sessions') or 0)
+
+    return [
+        {
+            'id': 'rtk',
+            'name': 'RTK (Filtre terminal)',
+            'installed': rtk_installed,
+            'status': 'Actif' if rtk_installed else 'Optionnel',
+            'measured': f"{rtk_saved:,} tok économisés (-{rtk_pct:.1f} % sur cmds filtrées)".replace(',', ' ') if (rtk_installed and rtk_saved > 0) else ('Installé · en attente de commandes' if rtk_installed else 'Non installé'),
+            'benefit': team['rtk']['benefit'],
+            'install_cmd': team['rtk']['install_cmd'],
+        },
+        {
+            'id': 'code_mode',
+            'name': 'Code Mode (Lots API)',
+            'installed': team['code_mode']['status'] == 'active',
+            'status': 'Actif' if team['code_mode']['status'] == 'active' else 'Optionnel',
+            'measured': f"{cm_sessions} sessions Code Mode enregistrées" if (team['code_mode']['status'] == 'active' and cm_sessions > 0) else ('Actif · gain variable selon les lots' if team['code_mode']['status'] == 'active' else 'Non installé'),
+            'benefit': team['code_mode']['benefit'],
+            'install_cmd': team['code_mode']['install_cmd'],
+        },
+        {
+            'id': 'graphify',
+            'name': 'Graphify (Carte AST locale)',
+            'installed': team['graphify']['status'] == 'active',
+            'status': 'Actif' if team['graphify']['status'] == 'active' else 'Optionnel',
+            'measured': 'Actif · AST local 0 LLM (mesuré par dépôt)' if team['graphify']['status'] == 'active' else 'Non installé',
+            'benefit': team['graphify']['benefit'],
+            'install_cmd': team['graphify']['install_cmd'],
+        },
+        {
+            'id': 'repomix',
+            'name': 'Repomix (Empaquetage sûr)',
+            'installed': team['repomix']['status'] == 'active',
+            'status': 'Actif' if team['repomix']['status'] == 'active' else 'Optionnel',
+            'measured': 'Actif · Secretlint ON (mesuré par export)' if team['repomix']['status'] == 'active' else 'Non installé',
+            'benefit': team['repomix']['benefit'],
+            'install_cmd': team['repomix']['install_cmd'],
+        },
+    ]
+
+
+def build_snapshot(repo=None):
+    """Build a complete privacy-safe local snapshot (zero prompt or secret text)."""
+    cfg = load_config()
+    rtk_data = None
+    try:
+        rtk_data = report(repo)
+    except (SystemExit, Exception):
+        bd = rtk_sqlite_breakdown()
+        if bd:
+            rtk_data = {'rtk_breakdown': bd}
+
+    codex = None
+    sessions = []
+    try:
+        codex = codex_latest_usage()
+        sessions.append(codex)
+    except Exception:
+        pass
+    claude = claude_latest_usage()
+    if claude:
+        sessions.append(claude)
+    oc = opencode_latest_usage()
+    if oc:
+        sessions.append(oc)
+
+    providers, active_id, active_mode = build_providers(
+        codex, claude, oc, pinned_provider=cfg.get('pinned_provider', 'auto')
+    )
+    record_snapshot_if_due(active_id, providers)
+
+    alerts = []
+    for p in providers:
+        for w in p.get('windows') or []:
+            if w.get('is_quota') and w.get('low_alert'):
+                alerts.append({
+                    'provider_id': p['id'],
+                    'provider': p['name'],
+                    'model': p.get('model') or '',
+                    'window': w['label'],
+                    'remaining_pct': w['remaining_pct'],
+                    'reset_in': w.get('reset_in'),
+                    'is_active_provider': p['id'] == active_id,
+                    'message': f"{p['name']} ({w['label']}) : {w['remaining_pct']}% restant ({w.get('reset_in') or 'reset bientôt'}). Prépare le handoff.",
+                })
+
+    compact_alerts = [
+        {
+            'provider_id': p['id'],
+            'provider': p['name'],
+            'model': p.get('model') or '',
+            'context_pct': p['context_pct'],
+            'is_active_provider': p['id'] == active_id,
+            'message': f"Contexte {p['name']} à {p['context_pct']}% : pense à compacter la conversation.",
+        }
+        for p in providers if p.get('needs_compact')
+    ]
+
+    bd = (rtk_data or {}).get('rtk_breakdown') or {}
+    mp = prompt_savings_summary()
+    rtk_saved = int(bd.get('total_saved') or 0)
+    rtk_in = int(bd.get('filtered_input') or 0)
+    rtk_today_saved = int(bd.get('today_saved') or 0)
+    rtk_today_in = int(bd.get('today_input') or 0)
+
+    tot_saved = rtk_saved + mp['saved_tokens']
+    tot_in = rtk_in + mp['total_before']
+    tot_pct = round(100.0 * tot_saved / tot_in, 1) if tot_in > 0 else 0.0
+
+    day_saved = rtk_today_saved + mp['today_saved']
+    day_in = rtk_today_in + mp['today_before']
+    day_pct = round(100.0 * day_saved / day_in, 1) if day_in > 0 else 0.0
+
+    team = team_status()
+    accelerators = build_accelerators(team, bd, oc)
+
+    savings = {
+        'total_saved_tokens': tot_saved,
+        'total_saved_pct': tot_pct,
+        'today_saved_tokens': day_saved,
+        'today_saved_pct': day_pct,
+        'rtk_saved_tokens': rtk_saved,
+        'rtk_filtered_pct': float(bd.get('filtered_pct') or 0.0),
+        'rtk_today_saved': rtk_today_saved,
+        'rtk_today_pct': float(bd.get('today_pct') or 0.0),
+        'master_prompt': mp,
+        'installed_accelerators': sum(1 for a in accelerators if a['installed']),
+        'total_accelerators': len(accelerators),
+    }
+
+    return {
+        'schema_version': 'usage-control.snapshot.v4',
+        'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'privacy': 'Métadonnées locales uniquement : aucun texte de prompt, aucune réponse, aucun secret.',
+        'active_provider_id': active_id,
+        'active_provider_mode': active_mode,
+        'pinned_provider': cfg.get('pinned_provider', 'auto'),
+        'storage': storage_info(),
+        'team': team,
+        'accelerators': accelerators,
+        'savings': savings,
+        'last_team_run': last_team_run(),
+        'rtk': rtk_data,
+        'providers': providers,
+        'sessions': sessions,
+        'alerts': alerts,
+        'compact_alerts': compact_alerts,
+        'skills': list_skills(),
+        'latestSession': sessions[0] if sessions else None,
+    }
+
+
+def write_snapshot_js(output_path, repo=None):
+    snap = build_snapshot(repo)
+    out = Path(output_path)
+    out.write_text(
+        '// Généré localement par usage_control.py — métadonnées uniquement, zéro prompt.\n'
+        'window.USAGE_CONTROL_SNAPSHOT = ' + json.dumps(snap, ensure_ascii=False, indent=2) + ';\n',
+        encoding='utf-8',
+    )
+    return snap
+
+
+def serve(directory, port=8765):
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(directory), **kwargs)
+
+        def do_GET(self):
+            if self.path == '/api/snapshot':
+                data = json.dumps(build_snapshot(), ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            super().do_GET()
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    print(f'Usage-control disponible sur http://127.0.0.1:{port} (Ctrl+C pour arrêter)')
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', help='Trusted local Git repository')
+    parser.add_argument('--codex-latest', action='store_true', help='Export Codex model/token metadata only')
+    parser.add_argument('--codex-sessions', help='Optional local Codex sessions directory')
+    parser.add_argument('--snapshot', action='store_true', help='Write snapshot.js next to index.html and print JSON summary')
+    parser.add_argument('--json', action='store_true', help='Print privacy-safe JSON snapshot to stdout without writing files')
+    parser.add_argument('--list-skills', action='store_true', help='List local skills and their enabled/disabled state')
+    parser.add_argument('--toggle-skill', metavar='NAME', help='Reversibly toggle a local skill on/off')
+    parser.add_argument('--set-provider', metavar='ID', help='Pin active provider (auto, openai, claude, opencode, gemini)')
+    parser.add_argument('--record-prompt', nargs=3, metavar=('BEFORE', 'AFTER', 'INTENT'), help='Record anonymous Master Prompt token stats')
+    parser.add_argument('--serve', action='store_true', help='Serve Usage-control locally on 127.0.0.1 with live /api/snapshot')
+    parser.add_argument('--port', type=int, default=8765, help='Local HTTP port for --serve (default: 8765)')
+    args = parser.parse_args()
+
+    if args.codex_latest:
+        print(json.dumps(codex_latest_usage(args.codex_sessions), indent=2))
+    elif args.list_skills:
+        print(json.dumps(list_skills(), ensure_ascii=False, indent=2))
+    elif args.toggle_skill:
+        print(json.dumps(toggle_skill(args.toggle_skill), ensure_ascii=False, indent=2))
+    elif args.set_provider:
+        cfg = save_config({'pinned_provider': args.set_provider.strip().lower()})
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+    elif args.record_prompt:
+        b, a, intent = args.record_prompt
+        print(json.dumps(record_prompt_stat(int(b), int(a), intent), ensure_ascii=False, indent=2))
+    elif args.json:
+        print(json.dumps(build_snapshot(repo=args.repo), ensure_ascii=False))
+    elif args.snapshot:
+        here = Path(__file__).resolve().parent
+        snap = write_snapshot_js(here / 'snapshot.js', repo=args.repo)
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+    elif args.serve:
+        serve(Path(__file__).resolve().parent, port=args.port)
+    else:
+        print(json.dumps(report(args.repo), indent=2))

@@ -1,0 +1,1991 @@
+import Cocoa
+import SwiftUI
+import ApplicationServices
+
+// MARK: - Snapshot Models (V4 — Local-first, Zero Prompts, Honest Metrics)
+
+struct SnapshotV4: Decodable {
+    struct StorageInfo: Decodable {
+        let dir: String?
+        let config_exists: Bool?
+        let db_exists: Bool?
+        let snapshots_count: Int?
+        let prompts_count: Int?
+        let privacy: String?
+    }
+    struct MasterPromptStats: Decodable {
+        let count: Int?
+        let total_before: Int?
+        let total_after: Int?
+        let saved_tokens: Int?
+        let saved_pct: Double?
+        let today_count: Int?
+        let today_saved: Int?
+        let today_pct: Double?
+    }
+    struct SavingsSummary: Decodable {
+        let total_saved_tokens: Int?
+        let total_saved_pct: Double?
+        let today_saved_tokens: Int?
+        let today_saved_pct: Double?
+        let rtk_saved_tokens: Int?
+        let rtk_filtered_pct: Double?
+        let rtk_today_saved: Int?
+        let rtk_today_pct: Double?
+        let master_prompt: MasterPromptStats?
+        let installed_accelerators: Int?
+        let total_accelerators: Int?
+    }
+    struct AcceleratorInfo: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let installed: Bool
+        let status: String
+        let measured: String
+        let benefit: String
+        let install_cmd: String
+    }
+    struct QuotaWindow: Decodable, Identifiable {
+        var id: String { label }
+        let label: String
+        let used_pct: Double?
+        let remaining_pct: Double?
+        let reset_in: String?
+        let sessions: Int?
+        let tokens: Int?
+        let cost_usd: Double?
+        let detail: String?
+        let source: String?
+        let is_quota: Bool?
+        let low_alert: Bool?
+    }
+    struct ProviderInfo: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let plan: String?
+        let model: String?
+        let status: String?
+        let is_active: Bool?
+        let windows: [QuotaWindow]?
+        let context_used: Int?
+        let context_window: Int?
+        let context_pct: Double?
+        let needs_compact: Bool?
+        let low_remaining_alert: Bool?
+        let min_remaining_pct: Double?
+        let quota_source: String?
+    }
+    struct AlertItem: Decodable, Identifiable {
+        var id: String { "\(provider_id ?? "")-\(window ?? "")" }
+        let provider_id: String?
+        let provider: String?
+        let model: String?
+        let window: String?
+        let remaining_pct: Double?
+        let reset_in: String?
+        let is_active_provider: Bool?
+        let message: String?
+    }
+    struct CompactAlert: Decodable, Identifiable {
+        var id: String { "\(provider_id ?? "")-\(model ?? "")" }
+        let provider_id: String?
+        let provider: String?
+        let model: String?
+        let context_pct: Double?
+        let is_active_provider: Bool?
+        let message: String?
+    }
+    struct SkillItem: Decodable, Identifiable {
+        var id: String { name }
+        let name: String
+        let source: String?
+        let enabled: Bool
+    }
+
+    let schema_version: String?
+    let generated_at: String?
+    let active_provider_id: String?
+    let active_provider_mode: String?
+    let pinned_provider: String?
+    let storage: StorageInfo?
+    let accelerators: [AcceleratorInfo]?
+    let savings: SavingsSummary?
+    let providers: [ProviderInfo]?
+    let alerts: [AlertItem]?
+    let compact_alerts: [CompactAlert]?
+    let skills: [SkillItem]?
+}
+
+// MARK: - Master Prompt Engine (Anthropic Context Engineering + OpenAI Reasoning Guide + Karpathy)
+
+struct MasterPromptAnalysis {
+    let intent: String
+    let tokensBefore: Int
+    let tokensAfter: Int
+    let savedTokens: Int
+    let savedPct: Double
+    let compactTokens: Int
+    let compactSavedPct: Double
+    let appliedRules: [String]
+    let rewritten: String
+    let compactOnly: String
+}
+
+enum MasterPromptEngine {
+    static func estTokens(_ s: String) -> Int {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        return max(1, Int(ceil(Double(trimmed.count) / 3.8)))
+    }
+
+    static func detectIntent(_ text: String) -> String {
+        let l = text.lowercased()
+        if l.contains("handoff") || l.contains("passation") || l.contains("reprise") { return "Handoff" }
+        if l.contains("bug") || l.contains("erreur") || l.contains("fix") || l.contains("corrig") || l.contains("cass") { return "Correctif" }
+        if l.contains("ui") || l.contains("ux") || l.contains("design") || l.contains("bouton") || l.contains("unslop") || l.contains("lisib") { return "UI / UX" }
+        if l.contains("audit") || l.contains("sécurit") || l.contains("securit") || l.contains("revue") { return "Audit" }
+        if l.contains("plan") || l.contains("architect") || l.contains("structure") { return "Architecture" }
+        if l.contains("crée") || l.contains("cree") || l.contains("ajoute") || l.contains("implément") || l.contains("build") { return "Développement" }
+        return "Général"
+    }
+
+    // Legacy 2023 anti-patterns that hurt modern reasoning models (OpenAI Reasoning Guide)
+    // Scoped strictly to the introductory clause (stops at comma/semicolon/newline) so task text is never eaten.
+    private static let legacyAntiPatterns: [String] = [
+        #"(?i)\b(tu es un expert mondial(?: en [^,.;:\n]+)?)[,.;:\s]*"#,
+        #"(?i)\b(tu es un expert(?: en [^,.;:\n]+)?)[,.;:\s]*"#,
+        #"(?i)\b(agis comme un [^,.;:\n]+)[,.;:\s]*"#,
+        #"(?i)\b(act as an? [^,.;:\n]+expert[^,.;:\n]*)[,.;:\s]*"#,
+        #"(?i)\b(pense étape par étape|réfléchis étape par étape|think step by step|prends une grande inspiration|take a deep breath)(?:\s+et\b)?[,.;:!?\s]*"#,
+        #"(?i)\b(sois extrêmement précis et rigoureux|ne fais aucune erreur)[,.;:!?\s]*"#,
+    ]
+
+    // Conversational noise & filler (Anthropic Attention Budget / Karpathy Signal-to-Noise)
+    private static let fillerPatterns: [String] = [
+        #"(?i)^(bonjour|bonsoir|salut|coucou|hello|hi|hey)[,!.\s]+"#,
+        #"(?i)\b(s['’]il te pla[îi]t|s['’]il vous pla[îi]t|stp|svp|please)\b[,.;:!?\s]*"#,
+        #"(?i)\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|est-ce que tu pourrais|peux-tu s['’]il te pla[îi]t|pourrais-tu)\b\s*"#,
+        #"(?i)\b(can you please|could you please|i would really like you to|i want you to please)\b\s*"#,
+        #"(?i)\b(n['’]h[ée]site pas [àa]|si possible|quand tu as le temps|merci d['’]avance|merci beaucoup|thanks in advance|thank you very much)\b[,.;:!?\s]*"#,
+        #"(?i)\b(en fait|du coup|au final|vraiment|absolument|tout simplement)\b\s*"#,
+    ]
+
+    private static let allowedAcronyms: Set<String> = [
+        "API", "SQL", "UI", "UX", "RTK", "SDE", "JSON", "CSS", "HTML", "CLI",
+        "MCP", "AST", "PDF", "URL", "HTTP", "HTTPS", "SSH", "GO", "CI", "CD",
+        "PR", "LLM", "RAM", "CPU", "OK", "TVA", "AVS", "LPP", "USAM", "DMG"
+    ]
+
+    static func analyzeAndRewrite(_ raw: String) -> MasterPromptAnalysis {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return MasterPromptAnalysis(
+                intent: "Général", tokensBefore: 0, tokensAfter: 0,
+                savedTokens: 0, savedPct: 0, compactTokens: 0, compactSavedPct: 0,
+                appliedRules: [], rewritten: "", compactOnly: ""
+            )
+        }
+
+        let tokensBefore = estTokens(trimmed)
+        let intent = detectIntent(trimmed)
+        var rules: [String] = []
+        var working = trimmed
+
+        // 1. Remove legacy reasoning anti-patterns (OpenAI Reasoning Guide)
+        var removedAntiPattern = false
+        for pat in legacyAntiPatterns {
+            let next = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+            if next != working {
+                removedAntiPattern = true
+                working = next
+            }
+        }
+        if removedAntiPattern { rules.append("Anti-patterns retirés") }
+
+        // 2. Remove conversational filler (Anthropic Attention Budget)
+        var removedFiller = false
+        for pat in fillerPatterns {
+            let next = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+            if next != working {
+                removedFiller = true
+                working = next
+            }
+        }
+        if removedFiller { rules.append("Bruit retiré") }
+
+        // 3. Calm aggressive ALL-CAPS shouting (OpenAI Goldilocks Zone)
+        let words = working.components(separatedBy: .whitespaces)
+        var calmedCaps = false
+        let normalizedWords = words.map { w -> String in
+            let letters = w.filter { $0.isLetter }
+            if letters.count >= 4 && letters == letters.uppercased() && !allowedAcronyms.contains(letters) {
+                calmedCaps = true
+                return w.lowercased()
+            }
+            return w
+        }
+        if calmedCaps {
+            working = normalizedWords.joined(separator: " ")
+            rules.append("Ton calibré")
+        }
+
+        // 4. Deduplicate lines & collapse whitespace (Context Rot prevention)
+        var seen = Set<String>()
+        var cleanLines: [String] = []
+        var removedDup = false
+        for rawLine in working.components(separatedBy: .newlines) {
+            let line = rawLine
+                .components(separatedBy: .whitespaces)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ,;"))
+            if line.isEmpty { continue }
+            let key = line.lowercased()
+            if seen.contains(key) {
+                removedDup = true
+            } else {
+                seen.insert(key)
+                cleanLines.append(line)
+            }
+        }
+        if removedDup { rules.append("Doublons supprimés") }
+
+        let compactOnly = cleanLines.joined(separator: "\n")
+
+        // 5. Adaptive Goldilocks structuring (Anthropic + Karpathy — zero boilerplate bloat!)
+        let lower = compactOnly.lowercased()
+        let hasVerification = lower.contains("test") || lower.contains("vérif") || lower.contains("verif") || lower.contains("preuve") || lower.contains("capture") || lower.contains("diff")
+
+        var rewritten = compactOnly
+        if cleanLines.count >= 3 {
+            // Multi-part prompt: clean minimal delimiters
+            let head = cleanLines[0]
+            let rest = cleanLines.dropFirst().map { $0.hasPrefix("-") ? $0 : "- \($0)" }.joined(separator: "\n")
+            rewritten = "Objectif : \(head)\nDétails :\n\(rest)"
+            rules.append("Délimiteurs clairs")
+        } else if let first = cleanLines.first, !first.isEmpty {
+            // Capitalize cleanly
+            let capped = first.prefix(1).uppercased() + first.dropFirst()
+            rewritten = cleanLines.count == 2 ? "\(capped)\n\(cleanLines[1])" : capped
+        }
+
+        // Add concise verification criterion only when useful and missing (never bloat tiny non-code questions)
+        if !hasVerification && tokensBefore >= 18 && intent != "Général" {
+            let checkLine: String
+            switch intent {
+            case "UI / UX": checkLine = "Vérification : capture avant/après et contraste vérifié."
+            case "Correctif", "Développement": checkLine = "Vérification : tests ciblés passants + diff minimal."
+            case "Audit": checkLine = "Vérification : séparer faits vérifiés et hypothèses."
+            default: checkLine = "Vérification : résultat concret et limites."
+            }
+            rewritten += "\n\(checkLine)"
+            rules.append("Critère vérifiable")
+        }
+
+        if rules.isEmpty { rules.append("Déjà optimal") }
+
+        let tokensAfter = estTokens(rewritten)
+        let savedTokens = tokensBefore - tokensAfter
+        let savedPct = tokensBefore > 0 ? (Double(savedTokens) / Double(tokensBefore)) * 100.0 : 0.0
+
+        let compactToks = estTokens(compactOnly)
+        let compactPct = tokensBefore > 0 ? (Double(tokensBefore - compactToks) / Double(tokensBefore)) * 100.0 : 0.0
+
+        return MasterPromptAnalysis(
+            intent: intent,
+            tokensBefore: tokensBefore,
+            tokensAfter: tokensAfter,
+            savedTokens: savedTokens,
+            savedPct: savedPct,
+            compactTokens: compactToks,
+            compactSavedPct: compactPct,
+            appliedRules: rules,
+            rewritten: rewritten,
+            compactOnly: compactOnly
+        )
+    }
+
+    static func handoffPrompt(provider: String, window: String, remainingPct: Double) -> String {
+        """
+        Prépare un handoff concis avant changement de fournisseur (\(provider) \(window) : \(String(format: "%.0f", remainingPct))% restant) :
+        1. Objectif en cours, dépôt/branche et dernier état vérifié
+        2. Changements faits, preuves obtenues et blocages restants
+        3. Prochaine action exacte prête à reprendre sur un autre fournisseur
+        """
+    }
+}
+
+// MARK: - Adaptive Liquid Glass Surface & Theme (Passe-partout Light & Dark)
+
+enum AppearanceMode: String, CaseIterable {
+    case auto = "auto"
+    case light = "light"
+    case dark = "dark"
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .light: return "Clair"
+        case .dark: return "Sombre"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .auto: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
+    var next: AppearanceMode {
+        switch self {
+        case .auto: return .light
+        case .light: return .dark
+        case .dark: return .auto
+        }
+    }
+
+    var swiftUIScheme: ColorScheme? {
+        switch self {
+        case .auto: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .auto: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+struct VisualEffectBlur: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .popover
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.isEmphasized = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+        nsView.state = .active
+    }
+}
+
+struct LiquidGlassBackdrop: View {
+    var cornerRadius: CGFloat
+    var isDark: Bool
+    var alertStroke: Color? = nil
+
+    var body: some View {
+        ZStack {
+            // Native macOS behind-window vibrancy (adapts automatically to Light & Dark)
+            VisualEffectBlur(material: isDark ? .hudWindow : .popover, blendingMode: .behindWindow)
+
+            // Frosted optical body tint for legibility over any wallpaper or app
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(isDark ? Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.46) : Color.white.opacity(0.46))
+
+            // Liquid Glass specular refraction sheen (top-lit, subtle)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.white.opacity(isDark ? 0.15 : 0.60), location: 0.0),
+                            .init(color: Color.white.opacity(isDark ? 0.03 : 0.14), location: 0.38),
+                            .init(color: Color.clear, location: 0.72),
+                            .init(color: Color.white.opacity(isDark ? 0.05 : 0.22), location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay(
+            // Specular Liquid Glass rim (bright top catch-light fading into soft edge)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(
+                    alertStroke != nil
+                        ? LinearGradient(colors: [alertStroke!.opacity(0.75), alertStroke!.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        : LinearGradient(
+                            colors: isDark
+                                ? [Color.white.opacity(0.32), Color.white.opacity(0.10), Color.white.opacity(0.18)]
+                                : [Color.white.opacity(0.92), Color.black.opacity(0.10), Color.white.opacity(0.55)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
+struct UCTheme {
+    let isDark: Bool
+
+    init(isDark: Bool) {
+        self.isDark = isDark
+    }
+
+    var card: Color { isDark ? Color.white.opacity(0.08) : Color.white.opacity(0.54) }
+    var cardActive: Color { isDark ? Color.white.opacity(0.14) : Color.white.opacity(0.78) }
+    var inputBg: Color { isDark ? Color.black.opacity(0.28) : Color.white.opacity(0.62) }
+    var chipBg: Color { isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06) }
+    var chipBgStrong: Color { isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.10) }
+    var border: Color { isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.12) }
+    var borderSubtle: Color { isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08) }
+    var textPrimary: Color { isDark ? Color(red: 0.96, green: 0.97, blue: 0.98) : Color(red: 0.08, green: 0.09, blue: 0.12) }
+    var textSecondary: Color { isDark ? Color(red: 0.72, green: 0.75, blue: 0.80) : Color(red: 0.26, green: 0.29, blue: 0.35) }
+    var textMuted: Color { isDark ? Color(red: 0.55, green: 0.58, blue: 0.64) : Color(red: 0.39, green: 0.43, blue: 0.50) }
+    var emerald: Color { isDark ? Color(red: 0.24, green: 0.84, blue: 0.58) : Color(red: 0.05, green: 0.50, blue: 0.28) }
+    var amber: Color { isDark ? Color(red: 0.96, green: 0.68, blue: 0.22) : Color(red: 0.72, green: 0.35, blue: 0.02) }
+    var crimson: Color { isDark ? Color(red: 0.95, green: 0.34, blue: 0.36) : Color(red: 0.78, green: 0.12, blue: 0.14) }
+    var neutralButton: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08) }
+    var primaryActionBg: Color { isDark ? Color(red: 0.95, green: 0.96, blue: 0.98) : Color(red: 0.10, green: 0.11, blue: 0.14) }
+    var primaryActionFg: Color { isDark ? Color(red: 0.07, green: 0.08, blue: 0.10) : Color.white }
+    var trackBg: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.10) }
+}
+
+// MARK: - ViewModel
+
+final class UsageControlVM: ObservableObject {
+    @Published var snapshot: SnapshotV4?
+    @Published var drawerOpen: Bool = false
+    @Published var selectedTab: Int = 0 // 0: Master Prompt, 1: Fournisseurs, 2: Économies, 3: Skills
+    @Published var targetAppName: String = UserDefaults.standard.string(forKey: "uc_target_app") ?? "OpenBot"
+    @Published var pinnedEverywhere: Bool = UserDefaults.standard.bool(forKey: "uc_pinned_everywhere")
+    @Published var appearanceMode: AppearanceMode = AppearanceMode(rawValue: UserDefaults.standard.string(forKey: "uc_appearance_mode") ?? "auto") ?? .auto
+    @Published var draftPrompt: String = ""
+    @Published var promptFeedback: String = ""
+    @Published var skillSearch: String = ""
+    @Published var isBusy: Bool = false
+    @Published var hasAccessibility: Bool = AXIsProcessTrusted()
+
+    var onToggleDrawer: (() -> Void)?
+    var onSelectTargetApp: ((String) -> Void)?
+    var onSelectProvider: ((String) -> Void)?
+    var onTogglePin: (() -> Void)?
+    var onSetAppearance: ((AppearanceMode) -> Void)?
+    var onNudge: ((CGFloat) -> Void)?
+    var onResetPosition: (() -> Void)?
+    var onRefresh: (() -> Void)?
+    var onToggleSkill: ((String) -> Void)?
+    var onSendToTargetApp: ((String, Bool) -> Void)?
+    var onRecordPromptStat: ((Int, Int, String) -> Void)?
+    var onRequestAccessibility: (() -> Void)?
+
+    var activeProvider: SnapshotV4.ProviderInfo? {
+        if let list = snapshot?.providers {
+            if let act = list.first(where: { $0.is_active == true }) { return act }
+            return list.first
+        }
+        return nil
+    }
+
+    /// Red alert ONLY if the currently active provider is under threshold!
+    var activeLowAlert: SnapshotV4.AlertItem? {
+        snapshot?.alerts?.first(where: { $0.is_active_provider == true })
+    }
+
+    /// Count of OTHER (non-active) providers that are low
+    var otherLowAlertsCount: Int {
+        snapshot?.alerts?.filter { $0.is_active_provider != true }.count ?? 0
+    }
+
+    var activeCompactAlert: SnapshotV4.CompactAlert? {
+        snapshot?.compact_alerts?.first(where: { $0.is_active_provider == true })
+    }
+
+    var hasSkills: Bool {
+        !(snapshot?.skills ?? []).isEmpty
+    }
+
+    var analysis: MasterPromptAnalysis {
+        MasterPromptEngine.analyzeAndRewrite(draftPrompt)
+    }
+
+    func formatK(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
+    }
+}
+
+// MARK: - Compact Floating Bar View (580 x 40 — Single Crisp Line, Unslop)
+
+struct CompactBarView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var vm: UsageControlVM
+    var onDragDelta: (CGFloat, CGFloat) -> Void
+    var onShowAnchorMenu: () -> Void
+    var onShowProviderMenu: () -> Void
+
+    @State private var lastDrag: CGPoint = .zero
+
+    private var isDark: Bool {
+        switch vm.appearanceMode {
+        case .dark: return true
+        case .light: return false
+        case .auto: return colorScheme == .dark
+        }
+    }
+
+    private var theme: UCTheme { UCTheme(isDark: isDark) }
+
+    private var activeSummary: String {
+        guard let p = vm.activeProvider else { return "Aucun fournisseur" }
+        let shortName = p.name.replacingOccurrences(of: "Google · ", with: "").replacingOccurrences(of: "Anthropic · ", with: "")
+        if let alert = vm.activeLowAlert {
+            return "\(shortName) \(alert.window ?? "5h") · \(Int(round(alert.remaining_pct ?? 0))) % rest."
+        }
+        if let qWin = p.windows?.first(where: { $0.is_quota == true }), let rem = qWin.remaining_pct {
+            return "\(shortName) \(qWin.label) · \(Int(round(rem))) % rest."
+        }
+        if let ctx = p.context_pct {
+            return "\(shortName) · Ctx \(Int(round(ctx))) %"
+        }
+        return "\(shortName) · Actif"
+    }
+
+    private var activeDotColor: Color {
+        if vm.activeLowAlert != nil { return theme.crimson }
+        if let p = vm.activeProvider {
+            if let qWin = p.windows?.first(where: { $0.is_quota == true }), let rem = qWin.remaining_pct {
+                if rem <= 10 { return theme.crimson }
+                if rem <= 25 { return theme.amber }
+            }
+            if let ctx = p.context_pct, ctx >= 75 { return theme.amber }
+        }
+        return theme.emerald
+    }
+
+    private var savingsLabel: String {
+        let saved = vm.snapshot?.savings?.total_saved_tokens ?? 0
+        let pct = vm.snapshot?.savings?.total_saved_pct ?? 0
+        if saved <= 0 { return "0 tok économisés" }
+        return "\(vm.formatK(saved)) tok économisés (-\(Int(round(pct))) %)"
+    }
+
+    var body: some View {
+        let t = theme
+        HStack(spacing: 10) {
+            // 1. Active AI Provider (clickable to switch or set Auto)
+            Button(action: onShowProviderMenu) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(activeDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(activeSummary)
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundColor(t.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(t.textMuted)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Fournisseur IA en cours (cliquer pour changer ou laisser en Auto)")
+
+            // Red Handoff button ONLY when the active provider is <= 10%
+            if let alert = vm.activeLowAlert {
+                Button(action: {
+                    let hp = MasterPromptEngine.handoffPrompt(
+                        provider: alert.provider ?? "Fournisseur",
+                        window: alert.window ?? "5h",
+                        remainingPct: alert.remaining_pct ?? 0
+                    )
+                    vm.onSendToTargetApp?(hp, false)
+                    vm.promptFeedback = "Prompt Handoff prêt."
+                }) {
+                    Text("Handoff")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(t.crimson)
+                        .foregroundColor(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+            } else if let comp = vm.activeCompactAlert {
+                Button(action: {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString("/compact", forType: .string)
+                    vm.promptFeedback = "/compact copié (contexte \(Int(comp.context_pct ?? 75)) %)."
+                    vm.selectedTab = 1
+                    if !vm.drawerOpen { vm.onToggleDrawer?() }
+                }) {
+                    Text("Compacter")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(t.amber.opacity(0.18))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(t.amber.opacity(0.50), lineWidth: 0.8))
+                        .foregroundColor(t.amber)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+            } else if vm.otherLowAlertsCount > 0 {
+                // Subtle non-intrusive indicator if another idle provider is low
+                Button(action: {
+                    vm.selectedTab = 1
+                    if !vm.drawerOpen { vm.onToggleDrawer?() }
+                }) {
+                    Text("\(vm.otherLowAlertsCount) bas")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(t.chipBg)
+                        .foregroundColor(t.textSecondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help("Un autre fournisseur non actif a un quota bas")
+            }
+
+            Rectangle()
+                .fill(t.border)
+                .frame(width: 1, height: 16)
+
+            // 2. Plain-language Token Savings
+            Button(action: {
+                vm.selectedTab = 2
+                if !vm.drawerOpen { vm.onToggleDrawer?() }
+            }) {
+                Text(savingsLabel)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(t.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help("Voir le détail réel des tokens économisés")
+
+            Spacer(minLength: 4)
+
+            // 3. Host Anchor App selector
+            Button(action: onShowAnchorMenu) {
+                HStack(spacing: 4) {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 10))
+                        .foregroundColor(t.textMuted)
+                    Text(vm.targetAppName)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(t.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundColor(t.textMuted)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(t.chipBg)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("App d’ancrage de la barre")
+
+            // 4. Monochrome Expand / Collapse Toggle
+            Button(action: { vm.onToggleDrawer?() }) {
+                Image(systemName: vm.drawerOpen ? "chevron.down" : "slider.horizontal.3")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(t.textPrimary)
+                    .frame(width: 26, height: 26)
+                    .background(vm.drawerOpen ? t.chipBgStrong : t.chipBg)
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.border, lineWidth: 0.8))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Ouvrir / fermer Usage-control")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .background(
+            LiquidGlassBackdrop(
+                cornerRadius: 13,
+                isDark: isDark,
+                alertStroke: vm.activeLowAlert != nil ? t.crimson : nil
+            )
+        )
+        .preferredColorScheme(vm.appearanceMode.swiftUIScheme)
+        .gesture(
+            DragGesture(minimumDistance: 3)
+                .onChanged { value in
+                    let dx = value.location.x - lastDrag.x
+                    let dy = -(value.location.y - lastDrag.y)
+                    if lastDrag != .zero { onDragDelta(dx, dy) }
+                    lastDrag = value.location
+                }
+                .onEnded { _ in lastDrag = .zero }
+        )
+    }
+}
+
+// MARK: - Expanded Cockpit Drawer View (580 x 476 — Adaptive Liquid Glass)
+
+struct CockpitDrawerView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var vm: UsageControlVM
+    @State private var showPreview: Bool = true
+    @State private var copiedInstallId: String? = nil
+
+    private var isDark: Bool {
+        switch vm.appearanceMode {
+        case .dark: return true
+        case .light: return false
+        case .auto: return colorScheme == .dark
+        }
+    }
+
+    private var t: UCTheme { UCTheme(isDark: isDark) }
+
+    private var visibleTabs: [(Int, String)] {
+        var list = [
+            (0, "Master Prompt"),
+            (1, "Fournisseurs"),
+            (2, "Économies"),
+        ]
+        if vm.hasSkills { list.append((3, "Skills")) }
+        return list
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 8) {
+                Text("Usage-control")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(t.textPrimary)
+                Text("local · privé")
+                    .font(.system(size: 11))
+                    .foregroundColor(t.textMuted)
+                Spacer()
+                Button(action: { vm.onSetAppearance?(vm.appearanceMode.next) }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: vm.appearanceMode.icon)
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(vm.appearanceMode.label)
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundColor(t.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(t.chipBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Apparence Liquid Glass : Auto (suit macOS) / Clair / Sombre")
+
+                Button(action: { vm.onRefresh?() }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(t.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("Actualiser les mesures")
+                Button(action: { vm.onToggleDrawer?() }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(t.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            // Flat underlined tabs
+            HStack(spacing: 18) {
+                ForEach(visibleTabs, id: \.0) { idx, title in
+                    Button(action: { vm.selectedTab = idx }) {
+                        VStack(spacing: 6) {
+                            Text(title)
+                                .font(.system(size: 12, weight: vm.selectedTab == idx ? .semibold : .regular))
+                                .foregroundColor(vm.selectedTab == idx ? t.textPrimary : t.textMuted)
+                            Rectangle()
+                                .fill(vm.selectedTab == idx ? t.textPrimary : Color.clear)
+                                .frame(height: 1.5)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+
+            Rectangle().fill(t.borderSubtle).frame(height: 1)
+
+            // Tab Content
+            Group {
+                switch vm.selectedTab {
+                case 0: masterPromptTab
+                case 1: providersTab
+                case 2: savingsTab
+                case 3: skillsTab
+                default: masterPromptTab
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .background(LiquidGlassBackdrop(cornerRadius: 15, isDark: isDark))
+        .preferredColorScheme(vm.appearanceMode.swiftUIScheme)
+    }
+
+    // MARK: Tab 0 — Master Prompt (Avant/Après % + Context Engineering Playbook)
+
+    private var masterPromptTab: some View {
+        let res = vm.analysis
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Écris ton prompt brut ici")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(t.textSecondary)
+                Spacer()
+                Text("Socle : Anthropic · OpenAI · Karpathy")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(t.textMuted)
+            }
+
+            // Single Input Box
+            ZStack(alignment: .topLeading) {
+                if vm.draftPrompt.isEmpty {
+                    Text("Ex. Bonjour, tu es un expert mondial, s’il te plaît pense étape par étape et corrige le bug sur...")
+                        .font(.system(size: 12))
+                        .foregroundColor(t.textMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: $vm.draftPrompt)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(t.textPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+            }
+            .frame(height: 92)
+            .background(t.inputBg)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            // Avant -> Après Token Savings Bar
+            HStack(spacing: 8) {
+                if res.tokensBefore > 0 {
+                    Text("Brut \(res.tokensBefore) tok → Optimisé \(res.tokensAfter) tok")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundColor(t.textPrimary)
+
+                    let pctVal = Int(round(res.savedPct))
+                    Text(pctVal > 0 ? "-\(pctVal) % économisés" : (pctVal == 0 ? "0 % (déjà net)" : "+\(abs(pctVal)) % struct."))
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(pctVal > 0 ? t.emerald.opacity(0.16) : t.chipBg)
+                        .foregroundColor(pctVal > 0 ? t.emerald : t.textSecondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                } else {
+                    Text("Analyse en temps réel dès la saisie")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(t.textMuted)
+                }
+                Spacer()
+                if res.tokensBefore > 0 {
+                    Button(action: { showPreview.toggle() }) {
+                        Text(showPreview ? "Masquer" : "Aperçu")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(t.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Applied Context Engineering Principles
+            if !res.appliedRules.isEmpty {
+                HStack(spacing: 6) {
+                    Text(res.intent)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(t.chipBgStrong)
+                        .foregroundColor(t.textPrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                    ForEach(res.appliedRules.prefix(3), id: \.self) { r in
+                        Text(r)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(t.textSecondary)
+                    }
+                }
+            }
+
+            // Preview of Rewritten Master Prompt
+            if showPreview && !res.rewritten.isEmpty {
+                ScrollView {
+                    Text(res.rewritten)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(t.textPrimary.opacity(0.92))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(9)
+                }
+                .frame(maxHeight: 110)
+                .background(t.card)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            Spacer(minLength: 2)
+
+            if !vm.promptFeedback.isEmpty {
+                Text(vm.promptFeedback)
+                    .font(.system(size: 11))
+                    .foregroundColor(t.emerald)
+            }
+
+            // Action Bar
+            HStack(spacing: 8) {
+                Button(action: {
+                    let out = vm.analysis
+                    guard !out.rewritten.isEmpty else { return }
+                    vm.onRecordPromptStat?(out.tokensBefore, out.tokensAfter, out.intent)
+                    vm.onSendToTargetApp?(out.rewritten, true)
+                    let pct = Int(round(out.savedPct))
+                    vm.promptFeedback = vm.hasAccessibility
+                        ? "Envoyé vers \(vm.targetAppName) (\(out.tokensBefore)→\(out.tokensAfter) tok, \(pct >= 0 ? "-\(pct) %" : "+\(abs(pct)) %"))."
+                        : "Copié (\(out.tokensBefore)→\(out.tokensAfter) tok) : fais ⌘V dans \(vm.targetAppName)."
+                    vm.draftPrompt = ""
+                }) {
+                    HStack(spacing: 5) {
+                        Text("Optimiser & Envoyer")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("⌘↩")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .opacity(0.70)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(t.primaryActionBg)
+                    .foregroundColor(t.primaryActionFg)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+
+                Button(action: {
+                    let out = vm.analysis
+                    guard !out.compactOnly.isEmpty else { return }
+                    vm.onRecordPromptStat?(out.tokensBefore, out.compactTokens, out.intent)
+                    vm.draftPrompt = out.compactOnly
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(out.compactOnly, forType: .string)
+                    vm.promptFeedback = "Compacté max : \(out.tokensBefore)→\(out.compactTokens) tok (-\(Int(round(out.compactSavedPct))) %) copié."
+                }) {
+                    Text("Compacter max")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(t.neutralButton)
+                        .foregroundColor(t.textPrimary)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    let out = vm.analysis
+                    guard !out.rewritten.isEmpty else { return }
+                    vm.onRecordPromptStat?(out.tokensBefore, out.tokensAfter, out.intent)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(out.rewritten, forType: .string)
+                    vm.promptFeedback = "Master Prompt copié (\(out.tokensBefore)→\(out.tokensAfter) tok)."
+                }) {
+                    Text("Copier")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(t.chipBg)
+                        .foregroundColor(t.textSecondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if !vm.hasAccessibility {
+                    Button(action: { vm.onRequestAccessibility?() }) {
+                        Text("Envoi auto…")
+                            .font(.system(size: 11))
+                            .foregroundColor(t.amber)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: Tab 1 — Fournisseurs (Active Selection + Clear Remaining Quotas)
+
+    private var providersTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                let modeLabel = vm.snapshot?.active_provider_mode == "manual" ? "Fournisseur épinglé" : "Détection automatique du fournisseur actif"
+                Text(modeLabel)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(t.textSecondary)
+                Spacer()
+                if vm.snapshot?.active_provider_mode == "manual" {
+                    Button(action: { vm.onSelectProvider?("auto") }) {
+                        Text("Revenir en Auto")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(t.textPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(t.neutralButton)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(vm.snapshot?.providers ?? []) { p in
+                        providerCard(p)
+                    }
+                }
+            }
+        }
+    }
+
+    private func providerCard(_ p: SnapshotV4.ProviderInfo) -> some View {
+        let isActive = p.is_active == true
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(p.low_remaining_alert == true ? t.crimson : (isActive ? t.emerald : t.textMuted))
+                    .frame(width: 7, height: 7)
+                Text(p.name)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(t.textPrimary)
+                if let model = p.model, !model.isEmpty {
+                    Text(model)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(t.textMuted)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isActive {
+                    Text("ACTIF")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(t.emerald.opacity(0.16))
+                        .foregroundColor(t.emerald)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                } else {
+                    Button(action: { vm.onSelectProvider?(p.id) }) {
+                        Text("Utiliser")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(t.chipBg)
+                            .foregroundColor(t.textSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Quota windows (Hero remaining % + crisp progress bar)
+            let wins = p.windows ?? []
+            if !wins.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(wins) { w in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(w.label)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(t.textSecondary)
+                                Spacer()
+                                if w.is_quota == true, let rem = w.remaining_pct {
+                                    Text("\(Int(round(rem))) % rest.")
+                                        .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                        .foregroundColor(rem <= 10 ? t.crimson : (rem <= 25 ? t.amber : t.emerald))
+                                } else if let sess = w.sessions {
+                                    Text("\(sess) sess.")
+                                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                        .foregroundColor(t.textPrimary)
+                                } else if let detail = w.detail {
+                                    Text(detail)
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(t.textMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if w.is_quota == true, let rem = w.remaining_pct {
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        RoundedRectangle(cornerRadius: 2.5)
+                                            .fill(t.trackBg)
+                                        RoundedRectangle(cornerRadius: 2.5)
+                                            .fill(rem <= 10 ? t.crimson : (rem <= 25 ? t.amber : t.emerald))
+                                            .frame(width: max(3, geo.size.width * CGFloat(rem / 100.0)))
+                                    }
+                                }
+                                .frame(height: 5)
+                                if let reset = w.reset_in {
+                                    Text(reset)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(t.textMuted)
+                                }
+                            } else if let cost = w.cost_usd, cost > 0 {
+                                Text("$\(String(format: "%.2f", cost)) · \(vm.formatK(w.tokens ?? 0)) tok")
+                                    .font(.system(size: 10).monospacedDigit())
+                                    .foregroundColor(t.textMuted)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(t.inputBg)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.borderSubtle, lineWidth: 0.8))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                }
+            }
+
+            // Footer: Context % + honest source + Handoff if low
+            HStack {
+                Text(p.quota_source ?? "")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(t.textMuted)
+                Spacer()
+                if let ctx = p.context_pct {
+                    Text("Contexte : \(Int(round(ctx))) %")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundColor(ctx >= 75 ? t.amber : t.textSecondary)
+                }
+                if p.low_remaining_alert == true {
+                    Button(action: {
+                        let hp = MasterPromptEngine.handoffPrompt(
+                            provider: p.name,
+                            window: p.windows?.first?.label ?? "5h",
+                            remainingPct: p.min_remaining_pct ?? 0
+                        )
+                        vm.onSendToTargetApp?(hp, false)
+                        vm.promptFeedback = "Prompt Handoff prêt."
+                    }) {
+                        Text("Préparer Handoff")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(t.crimson)
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(11)
+        .background(isActive ? t.cardActive : t.card)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isActive ? t.textPrimary.opacity(0.24) : t.borderSubtle, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // MARK: Tab 2 — Économies (Real Measured Savings + Optional Accelerators)
+
+    private var savingsTab: some View {
+        let s = vm.snapshot?.savings
+        let mp = s?.master_prompt
+        let st = vm.snapshot?.storage
+        return VStack(alignment: .leading, spacing: 12) {
+            // 3 Crisp KPI Cards (100% real measured numbers, zero hardcoded fake %)
+            HStack(spacing: 8) {
+                kpiBox(
+                    title: "Tokens économisés",
+                    value: vm.formatK(s?.total_saved_tokens ?? 0),
+                    sub: String(format: "-%.1f %% mesuré", s?.total_saved_pct ?? 0)
+                )
+                kpiBox(
+                    title: "Aujourd’hui",
+                    value: vm.formatK(s?.today_saved_tokens ?? 0),
+                    sub: String(format: "-%.1f %% aujourd’hui", s?.today_saved_pct ?? 0)
+                )
+                kpiBox(
+                    title: "Master Prompt",
+                    value: "\(mp?.count ?? 0) prompts",
+                    sub: (mp?.count ?? 0) > 0
+                        ? String(format: "%@ tok (-%.0f %%)", vm.formatK(mp?.saved_tokens ?? 0), mp?.saved_pct ?? 0)
+                        : "En attente du 1er prompt"
+                )
+            }
+
+            Text("Accélérateurs optionnels (détectés automatiquement)")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(t.textSecondary)
+
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(vm.snapshot?.accelerators ?? []) { acc in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(acc.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(t.textPrimary)
+                                    Text(acc.status)
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(acc.installed ? t.emerald.opacity(0.16) : t.chipBg)
+                                        .foregroundColor(acc.installed ? t.emerald : t.textMuted)
+                                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                }
+                                Text(acc.installed ? acc.measured : acc.benefit)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(t.textSecondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            if !acc.installed {
+                                Button(action: {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(acc.install_cmd, forType: .string)
+                                    copiedInstallId = acc.id
+                                }) {
+                                    Text(copiedInstallId == acc.id ? "Copié ✓" : "Installer")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(t.neutralButton)
+                                        .foregroundColor(t.textPrimary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
+                        .background(t.card)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.borderSubtle, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            // Honest local persistence footer
+            HStack {
+                Image(systemName: "internaldrive")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(t.textMuted)
+                Text("Enregistré en local : \(st?.snapshots_count ?? 0) relevés · \(st?.prompts_count ?? 0) stats prompt (0 texte sauvegardé)")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(t.textMuted)
+                Spacer()
+            }
+        }
+    }
+
+    private func kpiBox(title: String, value: String, sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10.5))
+                .foregroundColor(t.textMuted)
+            Text(value)
+                .font(.system(size: 16, weight: .bold).monospacedDigit())
+                .foregroundColor(t.textPrimary)
+                .lineLimit(1)
+            Text(sub)
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundColor(t.emerald)
+                .lineLimit(1)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(t.card)
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(t.borderSubtle, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    // MARK: Tab 3 — Skills (Shown only when local skills exist)
+
+    private var skillsTab: some View {
+        let allSkills = vm.snapshot?.skills ?? []
+        let filtered = allSkills.filter {
+            vm.skillSearch.isEmpty || $0.name.lowercased().contains(vm.skillSearch.lowercased())
+        }
+        let activeCount = allSkills.filter { $0.enabled }.count
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundColor(t.textMuted)
+                    TextField("Rechercher un skill…", text: $vm.skillSearch)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundColor(t.textPrimary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(t.inputBg)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                Text("\(activeCount)/\(allSkills.count) actifs")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundColor(t.textSecondary)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 5) {
+                    ForEach(filtered) { sk in
+                        HStack {
+                            Text(sk.name)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(sk.enabled ? t.textPrimary : t.textMuted)
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { sk.enabled },
+                                set: { _ in vm.onToggleSkill?(sk.name) }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(t.card)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.borderSubtle, lineWidth: 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Panels
+
+final class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class KeyableFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - AppDelegate (Self-Contained Bundle, Zero Hardcoded Personal Paths)
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let vm = UsageControlVM()
+    private var statusItem: NSStatusItem!
+    private var bubblePanel: NonActivatingPanel!
+    private var drawerPanel: KeyableFloatingPanel!
+
+    private let defaults = UserDefaults.standard
+    private let kTargetApp = "uc_target_app"
+    private let kPinnedEverywhere = "uc_pinned_everywhere"
+    private let kAppearanceMode = "uc_appearance_mode"
+    private let kOffsetXPrefix = "uc_offset_x_"
+    private let kOffsetYPrefix = "uc_offset_y_"
+
+    private var isHiddenByUser = false
+    private var notifiedLowKeys = Set<String>()
+    private var positionTimer: Timer?
+    private var metricsTimer: Timer?
+
+    private let bubbleWidth: CGFloat = 580
+    private let bubbleHeight: CGFloat = 40
+    private let drawerWidth: CGFloat = 580
+    private let drawerHeight: CGFloat = 476
+
+    /// Self-contained resolution: Bundle Contents/Resources/usage_control.py first, then sibling dev fallback.
+    private var resolvedScriptPath: String {
+        if let res = Bundle.main.resourceURL?.appendingPathComponent("usage_control.py"),
+           FileManager.default.fileExists(atPath: res.path) {
+            return res.path
+        }
+        let appDir = Bundle.main.bundleURL.deletingLastPathComponent()
+        let parentScript = appDir.deletingLastPathComponent().appendingPathComponent("usage_control.py")
+        if FileManager.default.fileExists(atPath: parentScript.path) {
+            return parentScript.path
+        }
+        return appDir.appendingPathComponent("usage_control.py").path
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        wireViewModel()
+        setupMenuBar()
+        setupPanels()
+        refreshMetrics()
+        updatePosition()
+
+        positionTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+            self?.updatePosition()
+        }
+        metricsTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.refreshMetrics()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(activeAppChanged),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil
+        )
+    }
+
+    private func wireViewModel() {
+        vm.onToggleDrawer = { [weak self] in self?.toggleDrawer() }
+        vm.onSelectTargetApp = { [weak self] name in self?.setTargetApp(name) }
+        vm.onSelectProvider = { [weak self] pid in self?.setActiveProvider(pid) }
+        vm.onTogglePin = { [weak self] in self?.togglePin() }
+        vm.onSetAppearance = { [weak self] mode in self?.setAppearance(mode) }
+        vm.onNudge = { [weak self] dy in self?.nudgeY(dy) }
+        vm.onResetPosition = { [weak self] in self?.resetOffset() }
+        vm.onRefresh = { [weak self] in self?.refreshMetrics() }
+        vm.onToggleSkill = { [weak self] name in self?.toggleSkill(name) }
+        vm.onSendToTargetApp = { [weak self] text, autoEnter in self?.sendToTargetApp(text: text, autoEnter: autoEnter) }
+        vm.onRecordPromptStat = { [weak self] b, a, intent in self?.recordPromptStat(before: b, after: a, intent: intent) }
+        vm.onRequestAccessibility = { [weak self] in self?.requestAccessibility() }
+    }
+
+    @objc private func activeAppChanged() { updatePosition() }
+
+    private func setupPanels() {
+        bubblePanel = NonActivatingPanel(
+            contentRect: NSRect(x: 300, y: 180, width: bubbleWidth, height: bubbleHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        bubblePanel.level = .floating
+        bubblePanel.isOpaque = false
+        bubblePanel.backgroundColor = .clear
+        bubblePanel.hasShadow = true
+        bubblePanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        bubblePanel.hidesOnDeactivate = false
+
+        let pillView = CompactBarView(
+            vm: vm,
+            onDragDelta: { [weak self] dx, dy in
+                guard let self = self else { return }
+                let kx = self.kOffsetXPrefix + self.vm.targetAppName
+                let ky = self.kOffsetYPrefix + self.vm.targetAppName
+                self.defaults.set(self.defaults.double(forKey: kx) + Double(dx), forKey: kx)
+                self.defaults.set(self.defaults.double(forKey: ky) + Double(dy), forKey: ky)
+                self.updatePosition()
+            },
+            onShowAnchorMenu: { [weak self] in self?.showAnchorMenu() },
+            onShowProviderMenu: { [weak self] in self?.showProviderMenu() }
+        )
+        let pillHost = NSHostingView(rootView: pillView)
+        pillHost.frame = NSRect(x: 0, y: 0, width: bubbleWidth, height: bubbleHeight)
+        bubblePanel.contentView = pillHost
+
+        drawerPanel = KeyableFloatingPanel(
+            contentRect: NSRect(x: 300, y: 228, width: drawerWidth, height: drawerHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        drawerPanel.level = .floating
+        drawerPanel.isOpaque = false
+        drawerPanel.backgroundColor = .clear
+        drawerPanel.hasShadow = true
+        drawerPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let drawerHost = NSHostingView(rootView: CockpitDrawerView(vm: vm))
+        drawerHost.frame = NSRect(x: 0, y: 0, width: drawerWidth, height: drawerHeight)
+        drawerPanel.contentView = drawerHost
+
+        applyAppearanceToPanels()
+    }
+
+    private func setAppearance(_ mode: AppearanceMode) {
+        vm.appearanceMode = mode
+        defaults.set(mode.rawValue, forKey: kAppearanceMode)
+        applyAppearanceToPanels()
+        rebuildStatusMenu()
+    }
+
+    private func applyAppearanceToPanels() {
+        let app = vm.appearanceMode.nsAppearance
+        bubblePanel?.appearance = app
+        drawerPanel?.appearance = app
+    }
+
+    @objc private func pickAppearance(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let mode = AppearanceMode(rawValue: raw) {
+            setAppearance(mode)
+        }
+    }
+
+    private func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = statusItem.button {
+            btn.title = "UC"
+            btn.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+            btn.toolTip = "Usage-control"
+        }
+        rebuildStatusMenu()
+    }
+
+    private func rebuildStatusMenu() {
+        let menu = NSMenu()
+        let hdr = NSMenuItem(title: "Usage-control · Local", action: nil, keyEquivalent: "")
+        hdr.isEnabled = false
+        menu.addItem(hdr)
+        menu.addItem(.separator())
+
+        let toggleItem = NSMenuItem(title: isHiddenByUser ? "Afficher la barre" : "Masquer la barre", action: #selector(toggleVisibility), keyEquivalent: "b")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        let openItem = NSMenuItem(title: vm.drawerOpen ? "Fermer le cockpit" : "Ouvrir le cockpit", action: #selector(menuToggleDrawer), keyEquivalent: "m")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let pinItem = NSMenuItem(title: "Épingler sur toutes les apps", action: #selector(menuTogglePin), keyEquivalent: "p")
+        pinItem.state = vm.pinnedEverywhere ? .on : .off
+        pinItem.target = self
+        menu.addItem(pinItem)
+
+        let appMenu = NSMenu()
+        for app in ["OpenBot", "Codex", "T3 Code", "Claude", "Cursor", "Terminal", "Warp", "Ghostty", "App active"] {
+            let mi = NSMenuItem(title: app, action: #selector(pickTargetApp(_:)), keyEquivalent: "")
+            mi.representedObject = app
+            mi.state = (vm.targetAppName == app) ? .on : .off
+            mi.target = self
+            appMenu.addItem(mi)
+        }
+        let appSub = NSMenuItem(title: "App d’ancrage (\(vm.targetAppName))", action: nil, keyEquivalent: "")
+        appSub.submenu = appMenu
+        menu.addItem(appSub)
+
+        let themeMenu = NSMenu()
+        for mode in AppearanceMode.allCases {
+            let mi = NSMenuItem(title: mode.label, action: #selector(pickAppearance(_:)), keyEquivalent: "")
+            mi.representedObject = mode.rawValue
+            mi.state = (vm.appearanceMode == mode) ? .on : .off
+            mi.target = self
+            themeMenu.addItem(mi)
+        }
+        let themeSub = NSMenuItem(title: "Apparence Liquid Glass (\(vm.appearanceMode.label))", action: nil, keyEquivalent: "")
+        themeSub.submenu = themeMenu
+        menu.addItem(themeSub)
+
+        menu.addItem(.separator())
+        let up = NSMenuItem(title: "Monter la barre (+12 px)", action: #selector(menuNudgeUp), keyEquivalent: "")
+        up.target = self
+        menu.addItem(up)
+        let dn = NSMenuItem(title: "Descendre la barre (-12 px)", action: #selector(menuNudgeDown), keyEquivalent: "")
+        dn.target = self
+        menu.addItem(dn)
+        let rst = NSMenuItem(title: "Recentrer la position", action: #selector(menuResetOffset), keyEquivalent: "")
+        rst.target = self
+        menu.addItem(rst)
+
+        menu.addItem(.separator())
+        let axItem = NSMenuItem(
+            title: AXIsProcessTrusted() ? "Envoi direct & suivi texte : Actif ✓" : "Activer envoi direct (Accessibilité)…",
+            action: #selector(menuRequestAX), keyEquivalent: ""
+        )
+        axItem.target = self
+        menu.addItem(axItem)
+
+        let refItem = NSMenuItem(title: "Actualiser maintenant", action: #selector(menuRefresh), keyEquivalent: "r")
+        refItem.target = self
+        menu.addItem(refItem)
+
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quitter Usage-control", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    private func showProviderMenu() {
+        let menu = NSMenu()
+        let autoItem = NSMenuItem(title: "Automatique (dernier actif)", action: #selector(pickProvider(_:)), keyEquivalent: "")
+        autoItem.representedObject = "auto"
+        autoItem.state = (vm.snapshot?.pinned_provider ?? "auto") == "auto" ? .on : .off
+        autoItem.target = self
+        menu.addItem(autoItem)
+        menu.addItem(.separator())
+
+        for p in vm.snapshot?.providers ?? [] {
+            let mi = NSMenuItem(title: p.name, action: #selector(pickProvider(_:)), keyEquivalent: "")
+            mi.representedObject = p.id
+            mi.state = (vm.snapshot?.pinned_provider == p.id) ? .on : .off
+            mi.target = self
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
+        let openTab = NSMenuItem(title: "Voir tous les quotas…", action: #selector(openProvidersTab), keyEquivalent: "")
+        openTab.target = self
+        menu.addItem(openTab)
+
+        let pt = NSPoint(x: 14, y: bubbleHeight + 4)
+        menu.popUp(positioning: nil, at: pt, in: bubblePanel.contentView)
+    }
+
+    @objc private func pickProvider(_ sender: NSMenuItem) {
+        if let pid = sender.representedObject as? String { setActiveProvider(pid) }
+    }
+
+    @objc private func openProvidersTab() {
+        vm.selectedTab = 1
+        if !vm.drawerOpen { toggleDrawer() }
+    }
+
+    private func showAnchorMenu() {
+        let menu = NSMenu()
+        let hdr = NSMenuItem(title: "App d’ancrage de la barre", action: nil, keyEquivalent: "")
+        hdr.isEnabled = false
+        menu.addItem(hdr)
+        menu.addItem(.separator())
+
+        let presets = ["OpenBot", "Codex", "T3 Code", "Claude", "Cursor", "Terminal", "Warp", "Ghostty", "App active"]
+        for name in presets {
+            let mi = NSMenuItem(title: name, action: #selector(pickTargetApp(_:)), keyEquivalent: "")
+            mi.representedObject = name
+            mi.state = (vm.targetAppName == name) ? .on : .off
+            mi.target = self
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
+        let pin = NSMenuItem(title: "Épingler partout", action: #selector(menuTogglePin), keyEquivalent: "")
+        pin.state = vm.pinnedEverywhere ? .on : .off
+        pin.target = self
+        menu.addItem(pin)
+        let rst = NSMenuItem(title: "Recentrer", action: #selector(menuResetOffset), keyEquivalent: "")
+        rst.target = self
+        menu.addItem(rst)
+
+        let pt = NSPoint(x: bubbleWidth - 140, y: bubbleHeight + 4)
+        menu.popUp(positioning: nil, at: pt, in: bubblePanel.contentView)
+    }
+
+    @objc private func pickTargetApp(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String { setTargetApp(name) }
+    }
+
+    private func setTargetApp(_ name: String) {
+        vm.targetAppName = name
+        defaults.set(name, forKey: kTargetApp)
+        rebuildStatusMenu()
+        updatePosition()
+    }
+
+    private func setActiveProvider(_ pid: String) {
+        let script = resolvedScriptPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [script, "--set-provider", pid]
+            try? proc.run()
+            proc.waitUntilExit()
+            DispatchQueue.main.async { self?.refreshMetrics() }
+        }
+    }
+
+    private func recordPromptStat(before: Int, after: Int, intent: String) {
+        let script = resolvedScriptPath
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [script, "--record-prompt", "\(before)", "\(after)", intent]
+            try? proc.run()
+            proc.waitUntilExit()
+            DispatchQueue.main.async { self?.refreshMetrics() }
+        }
+    }
+
+    @objc private func toggleVisibility() {
+        isHiddenByUser.toggle()
+        if isHiddenByUser {
+            bubblePanel.orderOut(nil)
+            drawerPanel.orderOut(nil)
+            vm.drawerOpen = false
+        } else {
+            updatePosition()
+        }
+        rebuildStatusMenu()
+    }
+
+    @objc private func menuToggleDrawer() { toggleDrawer() }
+    @objc private func menuTogglePin() { togglePin() }
+    @objc private func menuNudgeUp() { nudgeY(12) }
+    @objc private func menuNudgeDown() { nudgeY(-12) }
+    @objc private func menuResetOffset() { resetOffset() }
+    @objc private func menuRequestAX() { requestAccessibility() }
+    @objc private func menuRefresh() { refreshMetrics() }
+    @objc private func quitApp() { NSApp.terminate(nil) }
+
+    private func togglePin() {
+        vm.pinnedEverywhere.toggle()
+        defaults.set(vm.pinnedEverywhere, forKey: kPinnedEverywhere)
+        rebuildStatusMenu()
+        updatePosition()
+    }
+
+    private func nudgeY(_ dy: CGFloat) {
+        let ky = kOffsetYPrefix + vm.targetAppName
+        defaults.set(defaults.double(forKey: ky) + Double(dy), forKey: ky)
+        updatePosition()
+    }
+
+    private func resetOffset() {
+        defaults.set(0.0, forKey: kOffsetXPrefix + vm.targetAppName)
+        defaults.set(0.0, forKey: kOffsetYPrefix + vm.targetAppName)
+        updatePosition()
+    }
+
+    private func toggleDrawer() {
+        vm.drawerOpen.toggle()
+        if vm.drawerOpen {
+            positionDrawerAboveBubble()
+            drawerPanel.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+            drawerPanel.makeKey()
+        } else {
+            drawerPanel.orderOut(nil)
+        }
+        rebuildStatusMenu()
+    }
+
+    private func positionDrawerAboveBubble() {
+        let bf = bubblePanel.frame
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(bf) }) ?? NSScreen.main
+        let sf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var x = bf.origin.x
+        var y = bf.maxY + 8
+        if y + drawerHeight > sf.maxY - 8 { y = max(sf.minY + 8, bf.minY - drawerHeight - 8) }
+        x = max(sf.minX + 8, min(x, sf.maxX - drawerWidth - 8))
+        drawerPanel.setFrame(NSRect(x: x, y: y, width: drawerWidth, height: drawerHeight), display: true)
+    }
+
+    private func requestAccessibility() {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.vm.hasAccessibility = AXIsProcessTrusted()
+            self?.rebuildStatusMenu()
+        }
+    }
+
+    private func sendToTargetApp(text: String, autoEnter: Bool) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+
+        if vm.drawerOpen {
+            vm.drawerOpen = false
+            drawerPanel.orderOut(nil)
+        }
+
+        let targetName = vm.targetAppName
+        if let app = NSWorkspace.shared.runningApplications.first(where: {
+            let n = ($0.localizedName ?? "").lowercased()
+            return !n.isEmpty && (n == targetName.lowercased() || n.contains(targetName.lowercased()))
+        }) {
+            app.activate()
+        }
+
+        guard AXIsProcessTrusted() else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            let src = CGEventSource(stateID: .hidSystemState)
+            if let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true),
+               let vUp = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false) {
+                vDown.flags = .maskCommand
+                vUp.flags = .maskCommand
+                vDown.post(tap: .cghidEventTap)
+                vUp.post(tap: .cghidEventTap)
+            }
+            if autoEnter {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    if let rDown = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
+                       let rUp = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false) {
+                        rDown.post(tap: .cghidEventTap)
+                        rUp.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+        }
+    }
+
+    private func updatePosition() {
+        guard !isHiddenByUser else { return }
+        vm.hasAccessibility = AXIsProcessTrusted()
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let frontName = front.localizedName ?? ""
+        let myPid = ProcessInfo.processInfo.processIdentifier
+
+        let target = vm.targetAppName
+        let matches: Bool
+        if vm.pinnedEverywhere || target == "App active" {
+            matches = true
+        } else if front.processIdentifier == myPid {
+            matches = true
+        } else {
+            matches = frontName.localizedCaseInsensitiveContains(target)
+        }
+
+        guard matches else {
+            if bubblePanel.isVisible { bubblePanel.orderOut(nil) }
+            if drawerPanel.isVisible { drawerPanel.orderOut(nil); vm.drawerOpen = false }
+            return
+        }
+
+        let screen = NSScreen.main ?? NSScreen.screens.first!
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let ox = CGFloat(defaults.double(forKey: kOffsetXPrefix + target))
+        let oy = CGFloat(defaults.double(forKey: kOffsetYPrefix + target))
+
+        var bx: CGFloat = screen.visibleFrame.midX - bubbleWidth / 2.0 + ox
+        var by: CGFloat = screen.visibleFrame.minY + 128 + oy
+
+        let anchorPid: pid_t = (front.processIdentifier == myPid)
+            ? (NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").localizedCaseInsensitiveContains(target) })?.processIdentifier ?? front.processIdentifier)
+            : front.processIdentifier
+
+        if let axRect = focusedTextInputRect(pid: anchorPid, primaryHeight: primaryHeight) {
+            bx = axRect.midX - bubbleWidth / 2.0 + ox
+            by = axRect.maxY + 8 + oy
+        } else if let winRect = mainWindowRect(pid: anchorPid, primaryHeight: primaryHeight) {
+            bx = winRect.midX - bubbleWidth / 2.0 + ox
+            by = winRect.minY + 128 + oy
+        }
+
+        let sf = screen.visibleFrame
+        bx = max(sf.minX + 8, min(bx, sf.maxX - bubbleWidth - 8))
+        by = max(sf.minY + 8, min(by, sf.maxY - bubbleHeight - 8))
+
+        bubblePanel.setFrame(NSRect(x: bx, y: by, width: bubbleWidth, height: bubbleHeight), display: true)
+        if !bubblePanel.isVisible { bubblePanel.orderFrontRegardless() }
+        if vm.drawerOpen { positionDrawerAboveBubble() }
+    }
+
+    private func mainWindowRect(pid: pid_t, primaryHeight: CGFloat) -> NSRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var best: NSRect?
+        var bestArea: CGFloat = 0
+        for w in list {
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (w[kCGWindowLayer as String] as? Int ?? 1) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = b["X"], let y = b["Y"], let bw = b["Width"], let bh = b["Height"],
+                  bw >= 240, bh >= 180 else { continue }
+            let area = bw * bh
+            if area > bestArea {
+                bestArea = area
+                best = NSRect(x: x, y: primaryHeight - y - bh, width: bw, height: bh)
+            }
+        }
+        return best
+    }
+
+    private func focusedTextInputRect(pid: pid_t, primaryHeight: CGFloat) -> NSRect? {
+        guard AXIsProcessTrusted() else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        var focused: AnyObject?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let el = focused else { return nil }
+        let axEl = el as! AXUIElement
+        var roleObj: AnyObject?
+        _ = AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj)
+        let role = (roleObj as? String) ?? ""
+        guard role == "AXTextArea" || role == "AXTextField" || role == "AXWebArea" else { return nil }
+
+        var posVal: AnyObject?; var sizeVal: AnyObject?
+        guard AXUIElementCopyAttributeValue(axEl, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(axEl, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let pVal = posVal, let sVal = sizeVal else { return nil }
+        var pt = CGPoint.zero; var sz = CGSize.zero
+        AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
+        AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+        guard sz.width > 120, sz.height > 20, sz.height < 420 else { return nil }
+        return NSRect(x: pt.x, y: primaryHeight - pt.y - sz.height, width: sz.width, height: sz.height)
+    }
+
+    private func refreshMetrics() {
+        let script = resolvedScriptPath
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [script, "--json"]
+            var env = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            proc.environment = env
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = Pipe()
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                guard let snap = try? JSONDecoder().decode(SnapshotV4.self, from: data) else { return }
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.vm.snapshot = snap
+                    if let activeAlert = snap.alerts?.first(where: { $0.is_active_provider == true }) {
+                        let key = "\(activeAlert.provider_id ?? "")-\(activeAlert.window ?? "")"
+                        if !self.notifiedLowKeys.contains(key) {
+                            self.notifiedLowKeys.insert(key)
+                            NSSound.beep()
+                        }
+                    }
+                    if let btn = self.statusItem.button {
+                        let isLow = snap.alerts?.contains(where: { $0.is_active_provider == true }) == true
+                        btn.title = isLow ? "UC !" : "UC"
+                    }
+                }
+            } catch {
+                // Silent retry next cycle
+            }
+        }
+    }
+
+    private func toggleSkill(_ name: String) {
+        let script = resolvedScriptPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [script, "--toggle-skill", name]
+            try? proc.run()
+            proc.waitUntilExit()
+            DispatchQueue.main.async { self?.refreshMetrics() }
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

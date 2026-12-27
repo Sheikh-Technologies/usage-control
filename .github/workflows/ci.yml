@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-portability:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Python unit tests
+        run: python3 -B -m unittest -v test_usage.py
+
+      - name: Check portability (no hardcoded user paths or fake percentages)
+        run: |
+          if grep -rnE "/Users/|97,3|95,2|29,3" usage_control.py install.sh bubble/UsageControlBubble.swift docs/ README.md; then
+            echo "Portability or hardcoded metric check failed."
+            exit 1
+          fi
+          if grep -rn "/Users/" test_usage.py; then
+            echo "Hardcoded user path in tests."
+            exit 1
+          fi
+
+      - name: Build native SwiftUI bundle
+        run: ./install.sh

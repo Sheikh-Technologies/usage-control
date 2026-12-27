@@ -1,0 +1,134 @@
+# Usage-control
+
+**Cockpit macOS natif (Liquid Glass adaptatif), 100 % local et open-source pour suivre vos quotas IA en temps réel, économiser des tokens et améliorer vos prompts.**
+
+Signé **Sheikh Technologies** · Licence **Apache 2.0** · **Zéro télémétrie · Zéro cloud · Zéro prompt sauvegardé**.
+
+---
+
+## Pourquoi Usage-control est utile ?
+
+Lorsque vous travaillez au quotidien avec des assistants IA (OpenAI Codex, Claude Code, Google Gemini, OpenCode, Cursor, OpenBot, Terminal…), trois problèmes reviennent constamment :
+
+1. **Quotas opaques et coupures brutales** : vous découvrez que votre fenêtre `5h` ou `7j` est épuisée au milieu d’une tâche critique, sans avoir préparé de passation (*handoff*).
+2. **Gaspillage de tokens et « context rot »** : les prompts bruts chargés de formules inutiles, de répétitions ou de vieux réflexes de 2023 (*« tu es un expert mondial, pense étape par étape… »*) consomment des tokens pour rien et dégradent la qualité des modèles récents.
+3. **Visibilité fragmentée** : les économies réalisées par vos outils locaux (RTK, Master Prompt, etc.) ne sont pas visibles au moment où vous rédigez.
+
+**Usage-control résout ces trois points dans une barre flottante discrète en Liquid Glass** qui s’adapte automatiquement au thème de votre Mac (**Auto**, **Clair** ou **Sombre**) et s’ancre au-dessus de l’application de votre choix.
+
+---
+
+## Ce qui fonctionne immédiatement (zéro prérequis)
+
+Contrairement aux outils réservés aux configurations complexes, **Usage-control fonctionne dès la première minute sur n’importe quel Mac**, même sans RTK ni outil tiers :
+
+| Module | Fonctionnement dès l’installation |
+| :--- | :--- |
+| **Interface Liquid Glass adaptative** | S’adapte automatiquement au mode Clair ou Sombre de macOS (avec bascule manuelle `Auto / Clair / Sombre`), lisible sur tous les fonds et thèmes. |
+| **Fournisseur actif & quotas restants** | Détecte automatiquement le fournisseur IA utilisé en ce moment (Codex, Claude, Gemini, OpenCode) ou laisse choisir en 1 clic. Affiche l’alerte rouge `Handoff` **uniquement** si le fournisseur actif passe sous `10 %`, et `Compacter` dès `75 %` de contexte. |
+| **Master Prompt (avant / après en %)** | Nettoie et structure vos prompts bruts en direct selon le socle permanent d’ingénierie de contexte (Anthropic, OpenAI, Karpathy), avec compteur réel **`Brut X tok → Optimisé Y tok (-Z % économisés)`**. |
+| **Persistance locale sécurisée** | Enregistre vos préférences et compteurs agrégés dans `~/Library/Application Support/UsageControl/` (`config.json` + `metrics.sqlite`, permissions `0700`/`0600`). **Aucun texte de prompt, aucune réponse ni aucun secret n’est jamais écrit sur disque.** |
+| **Accélérateurs optionnels** | Si vous utilisez **RTK**, **Code Mode**, **Repomix** ou **Graphify**, ils sont détectés automatiquement et leurs **économies réelles mesurées** s’ajoutent au compteur. S’ils ne sont pas installés, aucun message d’erreur : juste une commande d’installation optionnelle. |
+
+---
+
+## Installation rapide (macOS)
+
+Prérequis : **macOS 14+** (recommandé macOS 15+), **Xcode Command Line Tools** (`swiftc`) et **Python 3** (inclus sur macOS).
+
+```bash
+git clone https://github.com/msheikhmohamud-svg/usage-control.git
+cd usage-control
+./install.sh
+open bubble/UsageControlBubble.app
+```
+
+Pour l’installer durablement dans `/Applications` :
+
+```bash
+cp -R bubble/UsageControlBubble.app /Applications/Usage-control.app
+open /Applications/Usage-control.app
+```
+
+> **100 % autonome :** `install.sh` compile le binaire natif SwiftUI et embarque `usage_control.py` directement dans `UsageControlBubble.app/Contents/Resources/`. Aucune dépendance externe (`npm`, `pip` ou serveur distant) n’est requise.
+
+---
+
+## Comment l’utiliser au quotidien
+
+1. **Choisissez votre app d’ancrage** : cliquez sur le sélecteur d’app à droite de la barre (ex. `OpenBot`, `Cursor`, `Claude`, `Codex`, `Terminal`, `Warp`, `App active`) ou activez **Épingler partout** pour garder la barre visible sur toutes vos fenêtres.
+2. **Suivez votre fournisseur actif** : la pastille à gauche indique votre modèle en cours. Cliquez dessus pour basculer manuellement de fournisseur ou revenir en mode **Automatique**.
+3. **Optimisez vos prompts avant envoi** : ouvrez le cockpit (`slider` à droite ou menu `UC` dans la barre des menus macOS), écrivez votre demande brute dans **Master Prompt**, observez le gain en tokens (`-X % économisés`), puis appuyez sur **`⌘↩` (Optimiser & Envoyer)** ou **Copier**.
+4. **Adaptez l’apparence Liquid Glass** : cliquez sur le bouton **`Auto / Clair / Sombre`** en haut du cockpit (ou dans la barre de menus `UC`) pour suivre votre système ou forcer un contraste précis.
+5. **Anticipez les coupures** : si le fournisseur actif passe sous `10 %` restant, cliquez sur **Handoff** pour générer un prompt de passation prêt à coller sur un autre modèle.
+
+Pour le manuel détaillé (calibration, raccourcis, autorisation Accessibilité, dépannage), consultez le **[Guide complet (`docs/GUIDE.md`)](./docs/GUIDE.md)**.
+
+---
+
+## Comment optimiser encore plus vos tokens
+
+Usage-control combine deux niveaux d’optimisation cumulatifs :
+
+### 1. Optimisation immédiate par le Master Prompt
+Le moteur local applique 5 règles issues de la littérature d’ingénierie de contexte moderne (détaillées dans [`docs/master-prompt-playbook.md`](./docs/master-prompt-playbook.md)) :
+- **Retrait des anti-patterns hérités** (*« tu es un expert mondial… »*, *« pense étape par étape… »*) qui rallongent les prompts et gênent les modèles de raisonnement modernes.
+- **Suppression du bruit conversationnel** et des doublons (*Attention Budget / Context Rot*).
+- **Calibrage du ton** (retrait des MAJUSCULES agressives, conservation des acronymes techniques).
+- **Structuration proportionnée** (*Goldilocks Zone*) sans jamais gonfler un prompt simple.
+- **Critère de vérification concis** ajouté uniquement quand il manque sur une tâche technique, pour éviter les allers-retours coûteux.
+
+### 2. Accélérateurs locaux optionnels (onglet Économies)
+- **RTK** (*Rust Token Killer*) : filtre les sorties terminal verbeuses (`git`, `rg`, tests, logs) avant qu’elles n’entrent dans le contexte de l’agent. Mesuré en direct depuis `history.db`.
+- **Code Mode** : regroupe plusieurs appels d’outils dans une seule exécution pour éviter les allers-retours inutiles.
+- **Graphify (AST)** : cartographie la structure d’un dépôt localement sans consommer de tokens LLM.
+- **Repomix (`--compress`)** : produit une vue condensée de l’architecture d’un projet.
+
+> **Règle d’honnêteté :** aucun pourcentage fictif n’est affiché. Seules les économies réellement mesurées sur votre machine (RTK `history.db` + statistiques locales Master Prompt) sont comptabilisées.
+
+---
+
+## Architecture & Vérification
+
+```text
+usage-control/
+├── bubble/
+│   └── UsageControlBubble.swift   # Interface macOS SwiftUI Liquid Glass adaptative
+├── usage_control.py               # Moteur local-first (détection, quotas, SQLite, CLI)
+├── test_usage.py                  # Suite de tests unitaires (Python unittest, 0 réseau)
+├── install.sh                     # Compilateur & packager autonome (.app)
+├── docs/
+│   ├── GUIDE.md                   # Guide d'utilisation et d'optimisation complet
+│   └── master-prompt-playbook.md  # Socle permanent d'ingénierie de contexte
+├── SECURITY.md                    # Politique sécurité & vie privée (local-first)
+├── CONTRIBUTING.md                # Règles de contribution
+└── LICENSE                        # Apache License 2.0 (Sheikh Technologies)
+```
+
+Exécuter les tests unitaires hors ligne :
+
+```bash
+python3 -B -m unittest -v test_usage.py
+```
+
+Tester le moteur en ligne de commande :
+
+```bash
+python3 usage_control.py --json
+```
+
+---
+
+## Confidentialité & Sécurité
+
+- **100 % local** : aucun appel réseau sortant, aucun compte requis, aucune télémétrie.
+- **Métadonnées uniquement** : seuls les noms de modèles, compteurs de tokens, fenêtres de quota et statistiques numériques anonymes sont lus ou enregistrés.
+- **Zéro prompt stocké** : le texte de vos prompts n’est jamais écrit dans `metrics.sqlite` ni dans `config.json`.
+- Voir [`SECURITY.md`](./SECURITY.md) pour la politique complète.
+
+---
+
+## Licence & Signature
+
+Distribué sous **Apache License 2.0** — Copyright © 2026 **Sheikh Technologies**.
+Voir [`LICENSE`](./LICENSE) pour le texte intégral.

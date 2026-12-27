@@ -526,6 +526,163 @@ final class UsageControlVM: ObservableObject {
 
 // MARK: - Compact Floating Bar View (580 x 40 — Single Crisp Line, Unslop)
 
+
+// MARK: - Provider Vector Logos (Retina-sharp, zero external network assets)
+
+struct ProviderLogoView: View {
+    let providerId: String
+    var size: CGFloat = 18
+
+    private var key: String { providerId.lowercased() }
+
+    var body: some View {
+        ZStack {
+            if key.contains("gemini") || key.contains("antigravity") || key == "agy" {
+                antigravityLogo
+            } else if key.contains("openai") || key.contains("gpt") || key.contains("codex") {
+                openaiLogo
+            } else if key.contains("claude") || key.contains("anthropic") {
+                claudeLogo
+            } else if key.contains("opencode") {
+                opencodeLogo
+            } else if key.contains("openbot") {
+                openbotLogo
+            } else if key.contains("cursor") {
+                monogramBadge("C", bg: Color(red: 0.14, green: 0.14, blue: 0.17), fg: .white)
+            } else if key.contains("copilot") {
+                monogramBadge("GH", bg: Color(red: 0.16, green: 0.20, blue: 0.28), fg: .white)
+            } else if key.contains("windsurf") {
+                monogramBadge("W", bg: Color(red: 0.06, green: 0.65, blue: 0.56), fg: .white)
+            } else {
+                let ch = String(providerId.prefix(1)).uppercased()
+                monogramBadge(ch.isEmpty ? "A" : ch, bg: Color.gray.opacity(0.35), fg: .white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+    }
+
+    // Antigravity geometric "A" arc mark (used for Gemini & Antigravity)
+    private var antigravityLogo: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.10, green: 0.14, blue: 0.28),
+                    Color(red: 0.16, green: 0.22, blue: 0.42)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Canvas { ctx, sz in
+                let w = sz.width, h = sz.height
+                var arch = Path()
+                arch.move(to: CGPoint(x: w * 0.22, y: h * 0.78))
+                arch.addCurve(
+                    to: CGPoint(x: w * 0.50, y: h * 0.18),
+                    control1: CGPoint(x: w * 0.30, y: h * 0.48),
+                    control2: CGPoint(x: w * 0.41, y: h * 0.22)
+                )
+                arch.addCurve(
+                    to: CGPoint(x: w * 0.78, y: h * 0.78),
+                    control1: CGPoint(x: w * 0.59, y: h * 0.22),
+                    control2: CGPoint(x: w * 0.70, y: h * 0.48)
+                )
+                let grad = GraphicsContext.Shading.linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.26, green: 0.52, blue: 0.96),
+                        Color(red: 0.58, green: 0.42, blue: 0.98),
+                        Color(red: 0.20, green: 0.78, blue: 0.62)
+                    ]),
+                    startPoint: CGPoint(x: w * 0.2, y: h * 0.8),
+                    endPoint: CGPoint(x: w * 0.8, y: h * 0.2)
+                )
+                ctx.stroke(arch, with: grad, style: StrokeStyle(lineWidth: w * 0.15, lineCap: .round, lineJoin: .round))
+                let dotRect = CGRect(x: w * 0.43, y: h * 0.56, width: w * 0.14, height: h * 0.14)
+                ctx.fill(Path(ellipseIn: dotRect), with: .color(.white.opacity(0.95)))
+            }
+        }
+    }
+
+    // OpenAI / GPT geometric 6-petal rosette mark
+    private var openaiLogo: some View {
+        ZStack {
+            Color(red: 0.06, green: 0.64, blue: 0.50)
+            Canvas { ctx, sz in
+                let cx = sz.width / 2, cy = sz.height / 2
+                let r = sz.width * 0.26
+                let strokeW = sz.width * 0.085
+                for i in 0..<6 {
+                    let angle = Double(i) * (Double.pi / 3.0)
+                    let px = cx + CGFloat(cos(angle)) * (r * 0.52)
+                    let py = cy + CGFloat(sin(angle)) * (r * 0.52)
+                    let loop = Path(ellipseIn: CGRect(x: px - r * 0.68, y: py - r * 0.68, width: r * 1.36, height: r * 1.36))
+                    ctx.stroke(loop, with: .color(.white.opacity(0.95)), lineWidth: strokeW)
+                }
+            }
+        }
+    }
+
+    // Claude / Anthropic terracotta radial burst mark
+    private var claudeLogo: some View {
+        ZStack {
+            Color(red: 0.85, green: 0.47, blue: 0.34)
+            Canvas { ctx, sz in
+                let cx = sz.width / 2, cy = sz.height / 2
+                let outer = sz.width * 0.36
+                let inner = sz.width * 0.10
+                for i in 0..<10 {
+                    let a = Double(i) * (2.0 * Double.pi / 10.0) - Double.pi / 2.0
+                    var ray = Path()
+                    ray.move(to: CGPoint(x: cx + CGFloat(cos(a)) * inner, y: cy + CGFloat(sin(a)) * inner))
+                    ray.addLine(to: CGPoint(x: cx + CGFloat(cos(a)) * outer, y: cy + CGFloat(sin(a)) * outer))
+                    ctx.stroke(ray, with: .color(.white.opacity(0.96)), style: StrokeStyle(lineWidth: sz.width * 0.085, lineCap: .round))
+                }
+            }
+        }
+    }
+
+    // OpenCode geometric nested-frame mark
+    private var opencodeLogo: some View {
+        ZStack {
+            Color(red: 0.11, green: 0.12, blue: 0.15)
+            Canvas { ctx, sz in
+                let w = sz.width, h = sz.height
+                let outer = CGRect(x: w * 0.20, y: h * 0.20, width: w * 0.60, height: h * 0.60)
+                ctx.stroke(Path(roundedRect: outer, cornerRadius: w * 0.10), with: .color(.white.opacity(0.94)), lineWidth: w * 0.11)
+                let inner = CGRect(x: w * 0.40, y: h * 0.40, width: w * 0.20, height: h * 0.20)
+                ctx.fill(Path(roundedRect: inner, cornerRadius: w * 0.04), with: .color(.white.opacity(0.94)))
+            }
+        }
+    }
+
+    // OpenBot geometric visor mark
+    private var openbotLogo: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.18, green: 0.22, blue: 0.34), Color(red: 0.10, green: 0.12, blue: 0.20)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            Canvas { ctx, sz in
+                let w = sz.width, h = sz.height
+                let visor = CGRect(x: w * 0.18, y: h * 0.32, width: w * 0.64, height: h * 0.36)
+                ctx.stroke(Path(roundedRect: visor, cornerRadius: h * 0.18), with: .color(.white.opacity(0.92)), lineWidth: w * 0.09)
+                ctx.fill(Path(ellipseIn: CGRect(x: w * 0.31, y: h * 0.44, width: w * 0.12, height: h * 0.12)), with: .color(Color(red: 0.36, green: 0.85, blue: 0.98)))
+                ctx.fill(Path(ellipseIn: CGRect(x: w * 0.57, y: h * 0.44, width: w * 0.12, height: h * 0.12)), with: .color(Color(red: 0.36, green: 0.85, blue: 0.98)))
+            }
+        }
+    }
+
+    private func monogramBadge(_ text: String, bg: Color, fg: Color) -> some View {
+        ZStack {
+            bg
+            Text(text)
+                .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
+                .foregroundColor(fg)
+        }
+    }
+}
+
 struct CompactBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: UsageControlVM
@@ -579,37 +736,16 @@ struct CompactBarView: View {
         return "\(vm.formatK(saved)) tok économisés (-\(Int(round(pct))) %)"
     }
 
-    private var brandIcon: NSImage? {
-        if let url = Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
-           let img = NSImage(contentsOf: url) {
-            return img
-        }
-        return nil
-    }
-
     var body: some View {
         let t = theme
-        HStack(spacing: 9) {
-            // 0. Sheikh Technologies emblem
-            if let icon = brandIcon {
-                Button(action: { vm.onToggleDrawer?() }) {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 20, height: 20)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help("Usage-control · Sheikh Technologies")
-            }
-
-            // 1. Active AI Provider (clickable to switch or set Auto)
+        HStack(spacing: 10) {
+            // 1. Active AI Provider with its own logo (Antigravity for Gemini, OpenAI/GPT, Claude, OpenCode, etc.)
             Button(action: onShowProviderMenu) {
                 HStack(spacing: 6) {
+                    ProviderLogoView(providerId: vm.activeProvider?.id ?? "gemini", size: 18)
                     Circle()
                         .fill(activeDotColor)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6, height: 6)
                     Text(activeSummary)
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundColor(t.textPrimary)
@@ -1108,9 +1244,10 @@ struct CockpitDrawerView: View {
         let isActive = p.is_active == true
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
+                ProviderLogoView(providerId: p.id, size: 18)
                 Circle()
                     .fill(p.low_remaining_alert == true ? t.crimson : (isActive ? t.emerald : t.textMuted))
-                    .frame(width: 7, height: 7)
+                    .frame(width: 6, height: 6)
                 Text(p.name)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(t.textPrimary)

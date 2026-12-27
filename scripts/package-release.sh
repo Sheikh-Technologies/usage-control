@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build Usage-control.app and package a clean macOS .dmg + SHA-256 checksum
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-4.4.0}"
+VERSION="${1:-4.4.1}"
 DIST_DIR="${SCRIPT_DIR}/dist"
 STAGE_DIR="$(mktemp -d)"
 DMG_PATH="${DIST_DIR}/UsageControl-v${VERSION}-macos.dmg"

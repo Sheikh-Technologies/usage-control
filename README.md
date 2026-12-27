@@ -46,7 +46,7 @@ Contrairement aux outils réservés aux configurations complexes, **Usage-contro
 ## Installation instantanée (macOS & Windows — zéro compilation)
 
 ### macOS (Apple Silicon & Intel, macOS 14+)
-1. Téléchargez **`UsageControl-v4.4.0-macos.dmg`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest).
+1. Téléchargez **`UsageControl-v4.4.1-macos.dmg`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest).
 2. Ouvrez le `.dmg` et glissez **`Usage-control.app`** dans le dossier **Applications**.
 3. Ouvrez **Usage-control** *(au premier lancement sans certificat Apple payant : clic droit → **Ouvrir** une seule fois)*.
 4. **Vos abonnements IA sont détectés automatiquement** (OpenAI Codex, Claude Code, Google Gemini / Antigravity, OpenCode, Cursor, OpenBot, Copilot, Windsurf…) — zéro clé API, zéro mot de passe à saisir.
@@ -54,7 +54,7 @@ Contrairement aux outils réservés aux configurations complexes, **Usage-contro
 
 ### Windows 10 / 11
 Prérequis : **Python 3** ([python.org](https://www.python.org/downloads/)).
-1. Téléchargez **`UsageControl-v4.4.0-windows.zip`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest) et décompressez-le.
+1. Téléchargez **`UsageControl-v4.4.1-windows.zip`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest) et décompressez-le.
 2. Lancez **`Usage-control.cmd`** (double-clic → ouvre le cockpit en fenêtre dédiée Edge/Chrome), **ou** exécutez `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -Autostart` pour créer le raccourci Bureau et le démarrage automatique.
 3. Vos outils IA locaux (`%USERPROFILE%\.codex`, `.claude`, `.gemini`, `%APPDATA%\Cursor`, etc.) sont détectés automatiquement.
 

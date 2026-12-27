@@ -847,19 +847,18 @@ _MP_LEGACY_ANTI_PATTERNS = [
 _MP_FILLER_PATTERNS = [
     re.compile(r'^(bonjour|bonsoir|salut|coucou|hello|hi|hey|ok|bon|alors)[,!.\s]+', re.IGNORECASE),
     re.compile(r"\b(s['’]il te pla[îi]t|s['’]il vous pla[îi]t|stp|svp|please)\b[,.;:!?\s]*", re.IGNORECASE),
-    re.compile(r"\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|je veux que tu|je souhaite que tu|est-ce que tu pourrais|est-ce que tu peux|peux-tu s['’]il te pla[îi]t|peux-tu|pourrais-tu|il faudrait que tu|fais en sorte que|fais en sorte de)\b\s*", re.IGNORECASE),
-    re.compile(r'\b(can you please|could you please|i would really like you to|i want you to please|please make sure to)\b\s*', re.IGNORECASE),
+    re.compile(r"\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|j['’]aimerais bien pouvoir|j['’]aimerais pouvoir|j['’]aimerais bien|j['’]aimerais|je souhaiterais? bien pouvoir|je souhaiterais? pouvoir|je souhaiterais? que tu|je souhaiterais? bien|je souhaiterais?|je souhaite pouvoir|je souhaite que tu|je souhaite|je voudrais bien pouvoir|je voudrais pouvoir|je voudrais que tu puisses|je voudrais que tu|je voudrais|je veux pouvoir|je veux que tu|je veux|j['’]ai envie de|on aimerait pouvoir|on voudrait pouvoir|est-ce que tu pourrais|est-ce que tu peux|peux-tu s['’]il te pla[îi]t|peux-tu|pourrais-tu|il faudrait que tu|il faudrait pouvoir|fais en sorte que|fais en sorte de)\b\s*", re.IGNORECASE),
+    re.compile(r"\b(can you please|could you please|i would really like (?:you )?to(?: be able to)?|i would like (?:you )?to(?: be able to)?|i['’]d like (?:you )?to(?: be able to)?|i want (?:you )?to(?: be able to)?(?: please)?|please make sure to)\b\s*", re.IGNORECASE),
     re.compile(r"\b(n['’]h[ée]site pas [àa]|si possible|quand tu as le temps|merci d['’]avance|merci beaucoup|thanks in advance|thank you very much)\b[,.;:!?\s]*", re.IGNORECASE),
-    re.compile(r'\b(à présent|a present|en fait|du coup|au final|vraiment|absolument|tout simplement|de plus|également|egalement|aussi)\b[,;\s]*', re.IGNORECASE),
+    re.compile(r'\b([àa] pr[ée]sent|en fait|du coup|au final|vraiment|absolument|tout simplement|franchement|honn[êe]tement|enfin|de plus|[ée]galement|aussi)\b[,;\s]*', re.IGNORECASE),
 ]
 
 _MP_COMPRESS_PATTERNS = [
-    (re.compile(r'\bqui doit être utilisable sur\b', re.IGNORECASE), 'compatible'),
-    (re.compile(r'\bqui doit etre utilisable sur\b', re.IGNORECASE), 'compatible'),
-    (re.compile(r'\b(afin de pouvoir|dans le but de|pour pouvoir)\b', re.IGNORECASE), 'pour'),
-    (re.compile(r'\bmettre à jour\b', re.IGNORECASE), 'MAJ'),
-    (re.compile(r'\bmettre a jour\b', re.IGNORECASE), 'MAJ'),
-    (re.compile(r'\b(par rapport à|au niveau de|en ce qui concerne)\b', re.IGNORECASE), 'sur'),
+    (re.compile(r'\bqui doit [êe]tre utilisable sur\b', re.IGNORECASE), 'compatible'),
+    (re.compile(r"\b(afin de pouvoir|afin de|dans le but de|dans l['’]optique de|pour pouvoir)\b", re.IGNORECASE), 'pour'),
+    (re.compile(r"\bafin d['’]", re.IGNORECASE), 'pour '),
+    (re.compile(r'\bmettre [àa] jour\b', re.IGNORECASE), 'MAJ'),
+    (re.compile(r'\b(par rapport [àa]|au niveau de|en ce qui concerne|pour ce qui est de)\b', re.IGNORECASE), 'sur'),
     (re.compile(r'\.{2,}'), '.'),
     (re.compile(r'!{2,}'), '!'),
     (re.compile(r'\?{2,}'), '?'),
@@ -885,15 +884,17 @@ def detect_prompt_intent(text):
     l = (text or '').lower()
     if re.search(r'\b(handoff|passation|reprise)\b', l):
         return 'Handoff'
-    if re.search(r'\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*)\b', l):
+    if re.search(r'\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*|r[ée]par\w*|marche\s+pas|fonctionn\w*\s+pas)\b', l):
         return 'Correctif'
-    if re.search(r'\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|écran|ecran)\b', l):
+    if re.search(r'\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|[ée]cran|interface|visuel\w*|mise en page)\b', l):
         return 'UI / UX'
-    if re.search(r'\b(audit|sécurit\w*|securit\w*|revue)\b', l):
+    if re.search(r'\b(audit|s[ée]curit\w*|revue|v[ée]rifi\w*|analys\w*)\b', l):
         return 'Audit'
-    if re.search(r'\b(plan|architect\w*|structure)\b', l):
+    if re.search(r'\b(commercialis\w*|vendre|vente|lancer|lancement|march[ée]|prix|tarif|mon[ée]tis\w*|client\w*|go[- ]to[- ]market|gtm|publi\w*|app store|mvp|produit)\b', l):
+        return 'Produit / Lancement'
+    if re.search(r'\b(plan|architect\w*|structure|roadmap|feuille de route|strat[ée]gi\w*|priorit\w*)\b', l):
         return 'Architecture'
-    if re.search(r'\b(crée\w*|cree\w*|ajoute\w*|implément\w*|implement\w*|build|prépar\w*|prepar\w*|install\w*)\b', l):
+    if re.search(r'\b(cr[ée]e\w*|ajoute\w*|impl[ée]ment\w*|build|pr[ée]par\w*|install\w*|finir|finalis\w*|terminer|achev\w*|avancer|travailler sur|logiciel|application|app|site|code|refactor\w*|d[ée]ploy\w*|migr\w*)\b', l):
         return 'Développement'
     return 'Général'
 
@@ -976,7 +977,8 @@ def optimize_prompt(raw):
     if removed_dup:
         rules.append('Doublons supprimés')
 
-    compact_only = '\n'.join(clean_lines)
+    raw_compact = '\n'.join(clean_lines)
+    compact_only = (raw_compact[0].upper() + raw_compact[1:]) if raw_compact else ''
     lower = compact_only.lower()
     has_discipline = any(k in lower for k in ('karpathy', 'pocock', 'ponytail', 'kowalski', 'test', 'vérif', 'verif', 'preuve', 'capture', 'diff'))
 
@@ -993,10 +995,11 @@ def optimize_prompt(raw):
     else:
         rewritten = compact_only
 
-    if not has_discipline and tokens_before >= 14 and intent != 'Général':
+    if not has_discipline and tokens_before >= 12 and intent != 'Général':
         discipline_map = {
             'Correctif': 'Règles : Pocock (reproduire → test ciblé) · Karpathy (patch minimal).',
             'Développement': 'Règles : Karpathy (hypothèses, patch ciblé) · Ponytail (minimum complet) · preuve.',
+            'Produit / Lancement': 'Règles : état réel vérifié → Ponytail (minimum livrable) → blocages & GO → prochaine action.',
             'Architecture': 'Règles : Karpathy (hypothèses) · Ponytail (minimum complet) · choix justifiés.',
             'UI / UX': 'Règles : Kowalski (hiérarchie, contraste, sobre) · capture avant/après.',
             'Audit': 'Règles : faits vérifiés vs hypothèses, lecture seule.',
@@ -1005,7 +1008,7 @@ def optimize_prompt(raw):
         rule_line = discipline_map.get(intent)
         if rule_line:
             rewritten += f'\n{rule_line}'
-            rules.append('Karpathy / Ponytail / Pocock')
+            rules.append('Karpathy · Ponytail · Pocock')
 
     if not rules:
         rules.append('Déjà optimal')

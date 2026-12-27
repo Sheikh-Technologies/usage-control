@@ -234,6 +234,14 @@ class TestUsage(unittest.TestCase):
         self.assertLessEqual(res_clean['tokens_after'], res_clean['tokens_before'])
         self.assertEqual(res_clean['applied_rules'], ['Déjà optimal'])
 
+        natural = "je souhaiterai pouvoir travailler sur sismdoni afin de finir enfin le logiciel et le commercialiser"
+        res_nat = optimize_prompt(natural)
+        self.assertEqual(res_nat['intent'], 'Produit / Lancement')
+        self.assertLess(res_nat['compact_tokens'], res_nat['tokens_before'])
+        self.assertIn('Bruit retiré', res_nat['applied_rules'])
+        self.assertIn('Ponytail', res_nat['rewritten'])
+        self.assertNotIn('je souhaiterai', res_nat['compact_only'].lower())
+
     def test_v42_sde_route_bridge_and_quota_failover(self):
         providers = [
             {'id': 'openai', 'name': 'OpenAI', 'is_active': True, 'low_remaining_alert': True},

@@ -144,11 +144,12 @@ enum MasterPromptEngine {
 
     static func detectIntent(_ text: String) -> String {
         if matchesWord(text, #"\b(handoff|passation|reprise)\b"#) { return "Handoff" }
-        if matchesWord(text, #"\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*)\b"#) { return "Correctif" }
-        if matchesWord(text, #"\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|écran|ecran)\b"#) { return "UI / UX" }
-        if matchesWord(text, #"\b(audit|sécurit\w*|securit\w*|revue)\b"#) { return "Audit" }
-        if matchesWord(text, #"\b(plan|architect\w*|structure)\b"#) { return "Architecture" }
-        if matchesWord(text, #"\b(crée\w*|cree\w*|ajoute\w*|implément\w*|implement\w*|build|prépar\w*|prepar\w*|install\w*)\b"#) { return "Développement" }
+        if matchesWord(text, #"\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*|r[ée]par\w*|marche\s+pas|fonctionn\w*\s+pas)\b"#) { return "Correctif" }
+        if matchesWord(text, #"\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|[ée]cran|interface|visuel\w*|mise en page)\b"#) { return "UI / UX" }
+        if matchesWord(text, #"\b(audit|s[ée]curit\w*|revue|v[ée]rifi\w*|analys\w*)\b"#) { return "Audit" }
+        if matchesWord(text, #"\b(commercialis\w*|vendre|vente|lancer|lancement|march[ée]|prix|tarif|mon[ée]tis\w*|client\w*|go[- ]to[- ]market|gtm|publi\w*|app store|mvp|produit)\b"#) { return "Produit / Lancement" }
+        if matchesWord(text, #"\b(plan|architect\w*|structure|roadmap|feuille de route|strat[ée]gi\w*|priorit\w*)\b"#) { return "Architecture" }
+        if matchesWord(text, #"\b(cr[ée]e\w*|ajoute\w*|impl[ée]ment\w*|build|pr[ée]par\w*|install\w*|finir|finalis\w*|terminer|achev\w*|avancer|travailler sur|logiciel|application|app|site|code|refactor\w*|d[ée]ploy\w*|migr\w*)\b"#) { return "Développement" }
         return "Général"
     }
 
@@ -167,19 +168,18 @@ enum MasterPromptEngine {
     private static let fillerPatterns: [String] = [
         #"(?i)^(bonjour|bonsoir|salut|coucou|hello|hi|hey|ok|bon|alors)[,!.\s]+"#,
         #"(?i)\b(s['’]il te pla[îi]t|s['’]il vous pla[îi]t|stp|svp|please)\b[,.;:!?\s]*"#,
-        #"(?i)\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|je veux que tu|je souhaite que tu|est-ce que tu pourrais|est-ce que tu peux|peux-tu s['’]il te pla[îi]t|peux-tu|pourrais-tu|il faudrait que tu|fais en sorte que|fais en sorte de)\b\s*"#,
-        #"(?i)\b(can you please|could you please|i would really like you to|i want you to please|please make sure to)\b\s*"#,
+        #"(?i)\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|j['’]aimerais bien pouvoir|j['’]aimerais pouvoir|j['’]aimerais bien|j['’]aimerais|je souhaiterais? bien pouvoir|je souhaiterais? pouvoir|je souhaiterais? que tu|je souhaiterais? bien|je souhaiterais?|je souhaite pouvoir|je souhaite que tu|je souhaite|je voudrais bien pouvoir|je voudrais pouvoir|je voudrais que tu puisses|je voudrais que tu|je voudrais|je veux pouvoir|je veux que tu|je veux|j['’]ai envie de|on aimerait pouvoir|on voudrait pouvoir|est-ce que tu pourrais|est-ce que tu peux|peux-tu s['’]il te pla[îi]t|peux-tu|pourrais-tu|il faudrait que tu|il faudrait pouvoir|fais en sorte que|fais en sorte de)\b\s*"#,
+        #"(?i)\b(can you please|could you please|i would really like (?:you )?to(?: be able to)?|i would like (?:you )?to(?: be able to)?|i['’]d like (?:you )?to(?: be able to)?|i want (?:you )?to(?: be able to)?(?: please)?|please make sure to)\b\s*"#,
         #"(?i)\b(n['’]h[ée]site pas [àa]|si possible|quand tu as le temps|merci d['’]avance|merci beaucoup|thanks in advance|thank you very much)\b[,.;:!?\s]*"#,
-        #"(?i)\b(à présent|a present|en fait|du coup|au final|vraiment|absolument|tout simplement|de plus|également|egalement|aussi)\b[,;\s]*"#,
+        #"(?i)\b([àa] pr[ée]sent|en fait|du coup|au final|vraiment|absolument|tout simplement|franchement|honn[êe]tement|enfin|de plus|[ée]galement|aussi)\b[,;\s]*"#,
     ]
 
     private static let compressReplacements: [(String, String)] = [
-        (#"(?i)\bqui doit être utilisable sur\b"#, "compatible"),
-        (#"(?i)\bqui doit etre utilisable sur\b"#, "compatible"),
-        (#"(?i)\b(afin de pouvoir|dans le but de|pour pouvoir)\b"#, "pour"),
-        (#"(?i)\bmettre à jour\b"#, "MAJ"),
-        (#"(?i)\bmettre a jour\b"#, "MAJ"),
-        (#"(?i)\b(par rapport à|au niveau de|en ce qui concerne)\b"#, "sur"),
+        (#"(?i)\bqui doit [êe]tre utilisable sur\b"#, "compatible"),
+        (#"(?i)\b(afin de pouvoir|afin de|dans le but de|dans l['’]optique de|pour pouvoir)\b"#, "pour"),
+        (#"(?i)\bafin d['’]"#, "pour "),
+        (#"(?i)\bmettre [àa] jour\b"#, "MAJ"),
+        (#"(?i)\b(par rapport [àa]|au niveau de|en ce qui concerne|pour ce qui est de)\b"#, "sur"),
         (#"\.{2,}"#, "."),
         (#"!{2,}"#, "!"),
         (#"\?{2,}"#, "?"),
@@ -272,7 +272,8 @@ enum MasterPromptEngine {
         }
         if removedDup { rules.append("Doublons supprimés") }
 
-        let compactOnly = cleanLines.joined(separator: "\n")
+        let rawCompact = cleanLines.joined(separator: "\n")
+        let compactOnly = rawCompact.isEmpty ? "" : (rawCompact.prefix(1).uppercased() + rawCompact.dropFirst())
 
         // 5. Adaptive Goldilocks structuring (Karpathy · Ponytail · Pocock · Kowalski — zero wrapper bloat!)
         let lower = compactOnly.lowercased()
@@ -293,13 +294,15 @@ enum MasterPromptEngine {
         }
 
         // Add 1-line Karpathy / Ponytail / Pocock / Kowalski discipline only when useful and missing
-        if !hasDiscipline && tokensBefore >= 14 && intent != "Général" {
+        if !hasDiscipline && tokensBefore >= 12 && intent != "Général" {
             let ruleLine: String?
             switch intent {
             case "Correctif":
                 ruleLine = "Règles : Pocock (reproduire → test ciblé) · Karpathy (patch minimal)."
             case "Développement":
                 ruleLine = "Règles : Karpathy (hypothèses, patch ciblé) · Ponytail (minimum complet) · preuve."
+            case "Produit / Lancement":
+                ruleLine = "Règles : état réel vérifié → Ponytail (minimum livrable) → blocages & GO → prochaine action."
             case "Architecture":
                 ruleLine = "Règles : Karpathy (hypothèses) · Ponytail (minimum complet) · choix justifiés."
             case "UI / UX":
@@ -313,7 +316,7 @@ enum MasterPromptEngine {
             }
             if let rl = ruleLine {
                 rewritten += "\n\(rl)"
-                rules.append("Karpathy / Ponytail / Pocock")
+                rules.append("Karpathy · Ponytail · Pocock")
             }
         }
 
@@ -1004,7 +1007,7 @@ struct CockpitDrawerView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(t.textSecondary)
                 Spacer()
-                Text("Socle : Anthropic · OpenAI · Karpathy")
+                Text("Karpathy · Ponytail · Pocock · Kowalski")
                     .font(.system(size: 10.5))
                     .foregroundColor(t.textMuted)
             }
@@ -1038,12 +1041,20 @@ struct CockpitDrawerView: View {
                         .foregroundColor(t.textPrimary)
 
                     let pctVal = Int(round(res.savedPct))
-                    Text(pctVal > 0 ? "-\(pctVal) % économisés" : (pctVal == 0 ? "0 % (déjà net)" : "+\(abs(pctVal)) % struct."))
+                    let compactPctVal = Int(round(res.compactSavedPct))
+                    let badgeText: String = {
+                        if pctVal > 0 { return "-\(pctVal) % économisés" }
+                        if compactPctVal > 0 { return "Bruit -\(compactPctVal) % · +règles" }
+                        if pctVal == 0 { return "0 % (déjà net)" }
+                        return "+\(abs(pctVal)) % struct."
+                    }()
+                    let isPositive = pctVal > 0 || compactPctVal > 0
+                    Text(badgeText)
                         .font(.system(size: 11, weight: .semibold).monospacedDigit())
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(pctVal > 0 ? t.emerald.opacity(0.16) : t.chipBg)
-                        .foregroundColor(pctVal > 0 ? t.emerald : t.textSecondary)
+                        .background(isPositive ? t.emerald.opacity(0.16) : t.chipBg)
+                        .foregroundColor(isPositive ? t.emerald : t.textSecondary)
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 } else {
                     Text("Analyse en temps réel dès la saisie")

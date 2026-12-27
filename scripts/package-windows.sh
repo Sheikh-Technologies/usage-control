@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Package portable Windows 10/11 ZIP + SHA-256 checksum
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-4.4.0}"
+VERSION="${1:-4.4.1}"
 DIST_DIR="${SCRIPT_DIR}/dist"
 STAGE_DIR="$(mktemp -d)"
 ZIP_PATH="${DIST_DIR}/UsageControl-v${VERSION}-windows.zip"

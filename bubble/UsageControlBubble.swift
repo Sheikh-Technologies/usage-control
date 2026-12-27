@@ -532,7 +532,7 @@ struct CompactBarView: View {
     var onShowAnchorMenu: () -> Void
     var onShowProviderMenu: () -> Void
 
-    @State private var lastDrag: CGPoint = .zero
+    @State private var lastDragScreen: NSPoint? = nil
 
     private var isDark: Bool {
         switch vm.appearanceMode {
@@ -728,13 +728,18 @@ struct CompactBarView: View {
         .preferredColorScheme(vm.appearanceMode.swiftUIScheme)
         .gesture(
             DragGesture(minimumDistance: 3)
-                .onChanged { value in
-                    let dx = value.location.x - lastDrag.x
-                    let dy = -(value.location.y - lastDrag.y)
-                    if lastDrag != .zero { onDragDelta(dx, dy) }
-                    lastDrag = value.location
+                .onChanged { _ in
+                    let cur = NSEvent.mouseLocation
+                    if let prev = lastDragScreen {
+                        let dx = cur.x - prev.x
+                        let dy = cur.y - prev.y
+                        if abs(dx) < 120 && abs(dy) < 120 {
+                            onDragDelta(dx, dy)
+                        }
+                    }
+                    lastDragScreen = cur
                 }
-                .onEnded { _ in lastDrag = .zero }
+                .onEnded { _ in lastDragScreen = nil }
         )
     }
 }
@@ -1416,6 +1421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var isHiddenByUser = false
     private var notifiedLowKeys = Set<String>()
+    private var lastInputRelativeAnchor: [String: (dxCenter: CGFloat, topFromWinBottom: CGFloat)] = [:]
     private var positionTimer: Timer?
     private var metricsTimer: Timer?
 
@@ -1866,18 +1872,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let oy = CGFloat(defaults.double(forKey: kOffsetYPrefix + target))
 
         var bx: CGFloat = screen.visibleFrame.midX - bubbleWidth / 2.0 + ox
-        var by: CGFloat = screen.visibleFrame.minY + 128 + oy
+        var by: CGFloat = screen.visibleFrame.minY + 86 + oy
 
         let anchorPid: pid_t = (front.processIdentifier == myPid)
             ? (NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").localizedCaseInsensitiveContains(target) })?.processIdentifier ?? front.processIdentifier)
             : front.processIdentifier
 
-        if let axRect = focusedTextInputRect(pid: anchorPid, primaryHeight: primaryHeight) {
+        let winRect = mainWindowRect(pid: anchorPid, primaryHeight: primaryHeight)
+
+        if let axRect = focusedTextInputRect(pid: anchorPid, primaryHeight: primaryHeight, winRect: winRect) {
             bx = axRect.midX - bubbleWidth / 2.0 + ox
-            by = axRect.maxY + 8 + oy
-        } else if let winRect = mainWindowRect(pid: anchorPid, primaryHeight: primaryHeight) {
-            bx = winRect.midX - bubbleWidth / 2.0 + ox
-            by = winRect.minY + 128 + oy
+            by = axRect.maxY + 4 + oy
+            if let wr = winRect {
+                lastInputRelativeAnchor[target] = (
+                    dxCenter: axRect.midX - wr.midX,
+                    topFromWinBottom: max(36, min(axRect.maxY - wr.minY, 220))
+                )
+            }
+        } else if let wr = winRect {
+            if let cached = lastInputRelativeAnchor[target] {
+                bx = wr.midX + cached.dxCenter - bubbleWidth / 2.0 + ox
+                by = wr.minY + cached.topFromWinBottom + 4 + oy
+            } else {
+                bx = wr.midX - bubbleWidth / 2.0 + ox
+                by = wr.minY + 86 + oy
+            }
         }
 
         let sf = screen.visibleFrame
@@ -1910,7 +1929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return best
     }
 
-    private func focusedTextInputRect(pid: pid_t, primaryHeight: CGFloat) -> NSRect? {
+    private func focusedTextInputRect(pid: pid_t, primaryHeight: CGFloat, winRect: NSRect?) -> NSRect? {
         guard AXIsProcessTrusted() else { return nil }
         let appEl = AXUIElementCreateApplication(pid)
         var focused: AnyObject?
@@ -1920,7 +1939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var roleObj: AnyObject?
         _ = AXUIElementCopyAttributeValue(axEl, kAXRoleAttribute as CFString, &roleObj)
         let role = (roleObj as? String) ?? ""
-        guard role == "AXTextArea" || role == "AXTextField" || role == "AXWebArea" else { return nil }
+        guard role == "AXTextArea" || role == "AXTextField" else { return nil }
 
         var posVal: AnyObject?; var sizeVal: AnyObject?
         guard AXUIElementCopyAttributeValue(axEl, kAXPositionAttribute as CFString, &posVal) == .success,
@@ -1929,8 +1948,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var pt = CGPoint.zero; var sz = CGSize.zero
         AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
         AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-        guard sz.width > 120, sz.height > 20, sz.height < 420 else { return nil }
-        return NSRect(x: pt.x, y: primaryHeight - pt.y - sz.height, width: sz.width, height: sz.height)
+        guard sz.width > 120, sz.height > 20, sz.height < 260 else { return nil }
+        let rect = NSRect(x: pt.x, y: primaryHeight - pt.y - sz.height, width: sz.width, height: sz.height)
+        // Ignore search bars or fields in the upper half of the window so the bar never jumps up.
+        if let wr = winRect, rect.midY > wr.minY + wr.height * 0.50 {
+            return nil
+        }
+        return rect
     }
 
     private func refreshMetrics() {

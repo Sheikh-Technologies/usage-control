@@ -694,6 +694,15 @@ def detect_extra_providers(home=None):
             ],
         ),
         (
+            'antigravity',
+            'Antigravity (AGY)',
+            'Agent CLI / IDE',
+            [
+                h / '.gemini/antigravity-acp',
+                h / '.gemini/antigravity',
+            ],
+        ),
+        (
             't3code',
             'T3 Code',
             'Client multi-agents',
@@ -836,12 +845,24 @@ _MP_LEGACY_ANTI_PATTERNS = [
 ]
 
 _MP_FILLER_PATTERNS = [
-    re.compile(r'^(bonjour|bonsoir|salut|coucou|hello|hi|hey)[,!.\s]+', re.IGNORECASE),
+    re.compile(r'^(bonjour|bonsoir|salut|coucou|hello|hi|hey|ok|bon|alors)[,!.\s]+', re.IGNORECASE),
     re.compile(r"\b(s['’]il te pla[îi]t|s['’]il vous pla[îi]t|stp|svp|please)\b[,.;:!?\s]*", re.IGNORECASE),
-    re.compile(r"\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|est-ce que tu pourrais|peux-tu s['’]il te pla[îi]t|pourrais-tu)\b\s*", re.IGNORECASE),
-    re.compile(r'\b(can you please|could you please|i would really like you to|i want you to please)\b\s*', re.IGNORECASE),
+    re.compile(r"\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|je veux que tu|je souhaite que tu|est-ce que tu pourrais|est-ce que tu peux|peux-tu s['’]il te pla[îi]t|peux-tu|pourrais-tu|il faudrait que tu|fais en sorte que|fais en sorte de)\b\s*", re.IGNORECASE),
+    re.compile(r'\b(can you please|could you please|i would really like you to|i want you to please|please make sure to)\b\s*', re.IGNORECASE),
     re.compile(r"\b(n['’]h[ée]site pas [àa]|si possible|quand tu as le temps|merci d['’]avance|merci beaucoup|thanks in advance|thank you very much)\b[,.;:!?\s]*", re.IGNORECASE),
-    re.compile(r'\b(en fait|du coup|au final|vraiment|absolument|tout simplement)\b\s*', re.IGNORECASE),
+    re.compile(r'\b(à présent|a present|en fait|du coup|au final|vraiment|absolument|tout simplement|de plus|également|egalement|aussi)\b[,;\s]*', re.IGNORECASE),
+]
+
+_MP_COMPRESS_PATTERNS = [
+    (re.compile(r'\bqui doit être utilisable sur\b', re.IGNORECASE), 'compatible'),
+    (re.compile(r'\bqui doit etre utilisable sur\b', re.IGNORECASE), 'compatible'),
+    (re.compile(r'\b(afin de pouvoir|dans le but de|pour pouvoir)\b', re.IGNORECASE), 'pour'),
+    (re.compile(r'\bmettre à jour\b', re.IGNORECASE), 'MAJ'),
+    (re.compile(r'\bmettre a jour\b', re.IGNORECASE), 'MAJ'),
+    (re.compile(r'\b(par rapport à|au niveau de|en ce qui concerne)\b', re.IGNORECASE), 'sur'),
+    (re.compile(r'\.{2,}'), '.'),
+    (re.compile(r'!{2,}'), '!'),
+    (re.compile(r'\?{2,}'), '?'),
 ]
 
 _MP_ALLOWED_ACRONYMS = {
@@ -849,6 +870,7 @@ _MP_ALLOWED_ACRONYMS = {
     'MCP', 'AST', 'PDF', 'URL', 'HTTP', 'HTTPS', 'SSH', 'GO', 'CI', 'CD',
     'PR', 'LLM', 'RAM', 'CPU', 'OK', 'TVA', 'AVS', 'LPP', 'USAM', 'DMG',
     'OS', 'RGB', 'SVG', 'PNG', 'CSV', 'JWT', 'OAuth', 'SQLITE', 'TS', 'JS',
+    'EXE', 'ZIP', 'MAJ', 'WIN', 'MAC',
 }
 
 
@@ -861,17 +883,17 @@ def est_tokens(text):
 
 def detect_prompt_intent(text):
     l = (text or '').lower()
-    if any(k in l for k in ('handoff', 'passation', 'reprise')):
+    if re.search(r'\b(handoff|passation|reprise)\b', l):
         return 'Handoff'
-    if any(k in l for k in ('bug', 'erreur', 'fix', 'corrig', 'cass')):
+    if re.search(r'\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*)\b', l):
         return 'Correctif'
-    if any(k in l for k in ('ui', 'ux', 'design', 'bouton', 'unslop', 'lisib')):
+    if re.search(r'\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|écran|ecran)\b', l):
         return 'UI / UX'
-    if any(k in l for k in ('audit', 'sécurit', 'securit', 'revue')):
+    if re.search(r'\b(audit|sécurit\w*|securit\w*|revue)\b', l):
         return 'Audit'
-    if any(k in l for k in ('plan', 'architect', 'structure')):
+    if re.search(r'\b(plan|architect\w*|structure)\b', l):
         return 'Architecture'
-    if any(k in l for k in ('crée', 'cree', 'ajoute', 'implément', 'implement', 'build')):
+    if re.search(r'\b(crée\w*|cree\w*|ajoute\w*|implément\w*|implement\w*|build|prépar\w*|prepar\w*|install\w*)\b', l):
         return 'Développement'
     return 'Général'
 
@@ -913,6 +935,11 @@ def optimize_prompt(raw):
         if nxt != working:
             removed_filler = True
             working = nxt
+    for pat, repl in _MP_COMPRESS_PATTERNS:
+        nxt = pat.sub(repl, working)
+        if nxt != working:
+            removed_filler = True
+            working = nxt
     if removed_filler:
         rules.append('Bruit retiré')
 
@@ -951,29 +978,34 @@ def optimize_prompt(raw):
 
     compact_only = '\n'.join(clean_lines)
     lower = compact_only.lower()
-    has_verif = any(k in lower for k in ('test', 'vérif', 'verif', 'preuve', 'capture', 'diff'))
+    has_discipline = any(k in lower for k in ('karpathy', 'pocock', 'ponytail', 'kowalski', 'test', 'vérif', 'verif', 'preuve', 'capture', 'diff'))
 
-    rewritten = compact_only
     if len(clean_lines) >= 3:
         head = clean_lines[0]
+        capped = head[0].upper() + head[1:] if len(head) > 1 else head.upper()
         rest = '\n'.join(l if l.startswith('-') else f'- {l}' for l in clean_lines[1:])
-        rewritten = f'Objectif : {head}\nDétails :\n{rest}'
-        rules.append('Délimiteurs clairs')
+        rewritten = f'{capped}\n{rest}'
+        rules.append('Structure concise')
     elif clean_lines:
         first = clean_lines[0]
         capped = first[0].upper() + first[1:] if len(first) > 1 else first.upper()
         rewritten = f'{capped}\n{clean_lines[1]}' if len(clean_lines) == 2 else capped
+    else:
+        rewritten = compact_only
 
-    if not has_verif and tokens_before >= 18 and intent != 'Général':
-        check_map = {
-            'UI / UX': 'Vérification : capture avant/après et contraste vérifié.',
-            'Correctif': 'Vérification : tests ciblés passants + diff minimal.',
-            'Développement': 'Vérification : tests ciblés passants + diff minimal.',
-            'Audit': 'Vérification : séparer faits vérifiés et hypothèses.',
+    if not has_discipline and tokens_before >= 14 and intent != 'Général':
+        discipline_map = {
+            'Correctif': 'Règles : Pocock (reproduire → test ciblé) · Karpathy (patch minimal).',
+            'Développement': 'Règles : Karpathy (hypothèses, patch ciblé) · Ponytail (minimum complet) · preuve.',
+            'Architecture': 'Règles : Karpathy (hypothèses) · Ponytail (minimum complet) · choix justifiés.',
+            'UI / UX': 'Règles : Kowalski (hiérarchie, contraste, sobre) · capture avant/après.',
+            'Audit': 'Règles : faits vérifiés vs hypothèses, lecture seule.',
+            'Handoff': 'Règles : dépôt, branche, SHA, preuves, blocages, prochaine action.',
         }
-        check_line = check_map.get(intent, 'Vérification : résultat concret et limites.')
-        rewritten += f'\n{check_line}'
-        rules.append('Critère vérifiable')
+        rule_line = discipline_map.get(intent)
+        if rule_line:
+            rewritten += f'\n{rule_line}'
+            rules.append('Karpathy / Ponytail / Pocock')
 
     if not rules:
         rules.append('Déjà optimal')
@@ -1114,9 +1146,12 @@ def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto'
         providers.append(gem)
 
     existing_ids = {p['id'] for p in providers}
+    gemini_covers_agy = any(p['id'] == 'gemini' and 'antigravity' in (p.get('plan') or '').lower() for p in providers)
     if include_extras:
         extras = extra_providers if extra_providers is not None else detect_extra_providers()
         for ep in extras:
+            if ep['id'] == 'antigravity' and gemini_covers_agy:
+                continue
             if ep['id'] not in existing_ids:
                 providers.append(ep)
                 existing_ids.add(ep['id'])
@@ -1461,6 +1496,18 @@ def serve(directory, port=8765):
         def do_GET(self):
             if self.path == '/api/snapshot':
                 data = json.dumps(build_snapshot(), ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if self.path.startswith('/api/optimize?'):
+                from urllib.parse import parse_qs, urlparse
+                qs = parse_qs(urlparse(self.path).query)
+                raw = (qs.get('prompt') or [''])[0]
+                data = json.dumps(optimize_prompt(raw), ensure_ascii=False).encode('utf-8')
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.send_header('Cache-Control', 'no-store')

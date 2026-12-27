@@ -138,14 +138,17 @@ enum MasterPromptEngine {
         return max(1, Int(ceil(Double(trimmed.count) / 3.8)))
     }
 
+    private static func matchesWord(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     static func detectIntent(_ text: String) -> String {
-        let l = text.lowercased()
-        if l.contains("handoff") || l.contains("passation") || l.contains("reprise") { return "Handoff" }
-        if l.contains("bug") || l.contains("erreur") || l.contains("fix") || l.contains("corrig") || l.contains("cass") { return "Correctif" }
-        if l.contains("ui") || l.contains("ux") || l.contains("design") || l.contains("bouton") || l.contains("unslop") || l.contains("lisib") { return "UI / UX" }
-        if l.contains("audit") || l.contains("sécurit") || l.contains("securit") || l.contains("revue") { return "Audit" }
-        if l.contains("plan") || l.contains("architect") || l.contains("structure") { return "Architecture" }
-        if l.contains("crée") || l.contains("cree") || l.contains("ajoute") || l.contains("implément") || l.contains("build") { return "Développement" }
+        if matchesWord(text, #"\b(handoff|passation|reprise)\b"#) { return "Handoff" }
+        if matchesWord(text, #"\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*)\b"#) { return "Correctif" }
+        if matchesWord(text, #"\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|écran|ecran)\b"#) { return "UI / UX" }
+        if matchesWord(text, #"\b(audit|sécurit\w*|securit\w*|revue)\b"#) { return "Audit" }
+        if matchesWord(text, #"\b(plan|architect\w*|structure)\b"#) { return "Architecture" }
+        if matchesWord(text, #"\b(crée\w*|cree\w*|ajoute\w*|implément\w*|implement\w*|build|prépar\w*|prepar\w*|install\w*)\b"#) { return "Développement" }
         return "Général"
     }
 
@@ -162,12 +165,24 @@ enum MasterPromptEngine {
 
     // Conversational noise & filler (Anthropic Attention Budget / Karpathy Signal-to-Noise)
     private static let fillerPatterns: [String] = [
-        #"(?i)^(bonjour|bonsoir|salut|coucou|hello|hi|hey)[,!.\s]+"#,
+        #"(?i)^(bonjour|bonsoir|salut|coucou|hello|hi|hey|ok|bon|alors)[,!.\s]+"#,
         #"(?i)\b(s['’]il te pla[îi]t|s['’]il vous pla[îi]t|stp|svp|please)\b[,.;:!?\s]*"#,
-        #"(?i)\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|est-ce que tu pourrais|peux-tu s['’]il te pla[îi]t|pourrais-tu)\b\s*"#,
-        #"(?i)\b(can you please|could you please|i would really like you to|i want you to please)\b\s*"#,
+        #"(?i)\b(j['’]aimerais vraiment que tu puisses|j['’]aimerais que tu puisses|j['’]aimerais bien que tu|je voudrais que tu puisses|je voudrais que tu|je veux que tu|je souhaite que tu|est-ce que tu pourrais|est-ce que tu peux|peux-tu s['’]il te pla[îi]t|peux-tu|pourrais-tu|il faudrait que tu|fais en sorte que|fais en sorte de)\b\s*"#,
+        #"(?i)\b(can you please|could you please|i would really like you to|i want you to please|please make sure to)\b\s*"#,
         #"(?i)\b(n['’]h[ée]site pas [àa]|si possible|quand tu as le temps|merci d['’]avance|merci beaucoup|thanks in advance|thank you very much)\b[,.;:!?\s]*"#,
-        #"(?i)\b(en fait|du coup|au final|vraiment|absolument|tout simplement)\b\s*"#,
+        #"(?i)\b(à présent|a present|en fait|du coup|au final|vraiment|absolument|tout simplement|de plus|également|egalement|aussi)\b[,;\s]*"#,
+    ]
+
+    private static let compressReplacements: [(String, String)] = [
+        (#"(?i)\bqui doit être utilisable sur\b"#, "compatible"),
+        (#"(?i)\bqui doit etre utilisable sur\b"#, "compatible"),
+        (#"(?i)\b(afin de pouvoir|dans le but de|pour pouvoir)\b"#, "pour"),
+        (#"(?i)\bmettre à jour\b"#, "MAJ"),
+        (#"(?i)\bmettre a jour\b"#, "MAJ"),
+        (#"(?i)\b(par rapport à|au niveau de|en ce qui concerne)\b"#, "sur"),
+        (#"\.{2,}"#, "."),
+        (#"!{2,}"#, "!"),
+        (#"\?{2,}"#, "?"),
     ]
 
     private static let allowedAcronyms: Set<String> = [
@@ -202,10 +217,17 @@ enum MasterPromptEngine {
         }
         if removedAntiPattern { rules.append("Anti-patterns retirés") }
 
-        // 2. Remove conversational filler (Anthropic Attention Budget)
+        // 2. Remove conversational filler & compress verbose phrasing (Anthropic Attention Budget)
         var removedFiller = false
         for pat in fillerPatterns {
             let next = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+            if next != working {
+                removedFiller = true
+                working = next
+            }
+        }
+        for (pat, repl) in compressReplacements {
+            let next = working.replacingOccurrences(of: pat, with: repl, options: .regularExpression)
             if next != working {
                 removedFiller = true
                 working = next
@@ -252,34 +274,47 @@ enum MasterPromptEngine {
 
         let compactOnly = cleanLines.joined(separator: "\n")
 
-        // 5. Adaptive Goldilocks structuring (Anthropic + Karpathy — zero boilerplate bloat!)
+        // 5. Adaptive Goldilocks structuring (Karpathy · Ponytail · Pocock · Kowalski — zero wrapper bloat!)
         let lower = compactOnly.lowercased()
-        let hasVerification = lower.contains("test") || lower.contains("vérif") || lower.contains("verif") || lower.contains("preuve") || lower.contains("capture") || lower.contains("diff")
+        let hasDiscipline = lower.contains("karpathy") || lower.contains("pocock") || lower.contains("ponytail")
+            || lower.contains("kowalski") || lower.contains("test") || lower.contains("vérif")
+            || lower.contains("verif") || lower.contains("preuve") || lower.contains("capture") || lower.contains("diff")
 
         var rewritten = compactOnly
         if cleanLines.count >= 3 {
-            // Multi-part prompt: clean minimal delimiters
             let head = cleanLines[0]
+            let capped = head.prefix(1).uppercased() + head.dropFirst()
             let rest = cleanLines.dropFirst().map { $0.hasPrefix("-") ? $0 : "- \($0)" }.joined(separator: "\n")
-            rewritten = "Objectif : \(head)\nDétails :\n\(rest)"
-            rules.append("Délimiteurs clairs")
+            rewritten = "\(capped)\n\(rest)"
+            rules.append("Structure concise")
         } else if let first = cleanLines.first, !first.isEmpty {
-            // Capitalize cleanly
             let capped = first.prefix(1).uppercased() + first.dropFirst()
             rewritten = cleanLines.count == 2 ? "\(capped)\n\(cleanLines[1])" : capped
         }
 
-        // Add concise verification criterion only when useful and missing (never bloat tiny non-code questions)
-        if !hasVerification && tokensBefore >= 18 && intent != "Général" {
-            let checkLine: String
+        // Add 1-line Karpathy / Ponytail / Pocock / Kowalski discipline only when useful and missing
+        if !hasDiscipline && tokensBefore >= 14 && intent != "Général" {
+            let ruleLine: String?
             switch intent {
-            case "UI / UX": checkLine = "Vérification : capture avant/après et contraste vérifié."
-            case "Correctif", "Développement": checkLine = "Vérification : tests ciblés passants + diff minimal."
-            case "Audit": checkLine = "Vérification : séparer faits vérifiés et hypothèses."
-            default: checkLine = "Vérification : résultat concret et limites."
+            case "Correctif":
+                ruleLine = "Règles : Pocock (reproduire → test ciblé) · Karpathy (patch minimal)."
+            case "Développement":
+                ruleLine = "Règles : Karpathy (hypothèses, patch ciblé) · Ponytail (minimum complet) · preuve."
+            case "Architecture":
+                ruleLine = "Règles : Karpathy (hypothèses) · Ponytail (minimum complet) · choix justifiés."
+            case "UI / UX":
+                ruleLine = "Règles : Kowalski (hiérarchie, contraste, sobre) · capture avant/après."
+            case "Audit":
+                ruleLine = "Règles : faits vérifiés vs hypothèses, lecture seule."
+            case "Handoff":
+                ruleLine = "Règles : dépôt, branche, SHA, preuves, blocages, prochaine action."
+            default:
+                ruleLine = nil
             }
-            rewritten += "\n\(checkLine)"
-            rules.append("Critère vérifiable")
+            if let rl = ruleLine {
+                rewritten += "\n\(rl)"
+                rules.append("Karpathy / Ponytail / Pocock")
+            }
         }
 
         if rules.isEmpty { rules.append("Déjà optimal") }

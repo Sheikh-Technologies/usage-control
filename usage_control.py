@@ -990,6 +990,55 @@ def optimize_prompt(raw):
     }
 
 
+def recommend_route(raw_prompt, providers=None):
+    """Local SDE-compatible tier router (0 network) combining prompt complexity & remaining quota."""
+    opt = optimize_prompt(raw_prompt)
+    intent = opt['intent']
+    tokens = opt['tokens_after']
+    lower = (raw_prompt or '').lower()
+
+    if intent in ('Audit', 'Architecture') or any(k in lower for k in ('contre-audit', 'migration', 'multi-agent', 'protocole')):
+        tier = 'multi_expert'
+        tier_label = 'Multi-agent / Approfondi'
+        reason = 'Tâche architecture, sécurité ou audit complexe'
+    elif intent in ('Correctif', 'Développement', 'UI / UX') and tokens >= 22:
+        tier = 'deep_single'
+        tier_label = 'Approfondi (1 modèle)'
+        reason = 'Tâche technique substantielle nécessitant raisonnement ciblé'
+    else:
+        tier = 'fast_single'
+        tier_label = 'Rapide / Économique'
+        reason = 'Demande courte ou ciblée : modèle rapide suffisant'
+
+    switch_suggestion = None
+    active_provider = None
+    if providers:
+        active_provider = next((p for p in providers if p.get('is_active')), providers[0])
+        if active_provider and active_provider.get('low_remaining_alert'):
+            alternatives = [
+                p for p in providers
+                if p.get('id') != active_provider.get('id') and not p.get('low_remaining_alert')
+            ]
+            if alternatives:
+                switch_suggestion = {
+                    'from': active_provider.get('id'),
+                    'to': alternatives[0].get('id'),
+                    'to_name': alternatives[0].get('name'),
+                    'reason': 'Quota actif < 10 % : bascule recommandée avant coupure',
+                }
+
+    return {
+        'schema': 'usage-control.sde-route.v1',
+        'tier': tier,
+        'tier_label': tier_label,
+        'reason': reason,
+        'intent': intent,
+        'tokens_after': tokens,
+        'active_provider': active_provider.get('id') if active_provider else None,
+        'switch_suggestion': switch_suggestion,
+    }
+
+
 def build_providers(codex, claude, opencode, gemini=None, pinned_provider='auto', include_extras=True, extra_providers=None, custom_extensions=None):
     """Build clean list of real AI providers and resolve which one is currently active."""
     providers = []
@@ -1434,6 +1483,8 @@ if __name__ == '__main__':
     parser.add_argument('--toggle-skill', metavar='NAME', help='Reversibly toggle a local skill on/off')
     parser.add_argument('--set-provider', metavar='ID', help='Pin active provider (auto, openai, claude, opencode, gemini)')
     parser.add_argument('--record-prompt', nargs=3, metavar=('BEFORE', 'AFTER', 'INTENT'), help='Record anonymous Master Prompt token stats')
+    parser.add_argument('--optimize', metavar='PROMPT', help='Optimize a prompt locally using Master Prompt rules (0 network)')
+    parser.add_argument('--route', metavar='PROMPT', help='Recommend an SDE-compatible model tier and quota failover locally')
     parser.add_argument('--serve', action='store_true', help='Serve Usage-control locally on 127.0.0.1 with live /api/snapshot')
     parser.add_argument('--port', type=int, default=8765, help='Local HTTP port for --serve (default: 8765)')
     args = parser.parse_args()
@@ -1450,6 +1501,11 @@ if __name__ == '__main__':
     elif args.record_prompt:
         b, a, intent = args.record_prompt
         print(json.dumps(record_prompt_stat(int(b), int(a), intent), ensure_ascii=False, indent=2))
+    elif args.optimize:
+        print(json.dumps(optimize_prompt(args.optimize), ensure_ascii=False, indent=2))
+    elif args.route:
+        snap = build_snapshot(repo=args.repo)
+        print(json.dumps(recommend_route(args.route, snap.get('providers')), ensure_ascii=False, indent=2))
     elif args.json:
         print(json.dumps(build_snapshot(repo=args.repo), ensure_ascii=False))
     elif args.snapshot:

@@ -18,6 +18,7 @@ from usage_control import (
     load_custom_provider_extensions,
     optimize_prompt,
     prompt_savings_summary,
+    recommend_route,
     record_prompt_stat,
     rtk_sqlite_breakdown,
     save_config,
@@ -232,6 +233,18 @@ class TestUsage(unittest.TestCase):
         res_clean = optimize_prompt(clean)
         self.assertLessEqual(res_clean['tokens_after'], res_clean['tokens_before'])
         self.assertEqual(res_clean['applied_rules'], ['Déjà optimal'])
+
+    def test_v42_sde_route_bridge_and_quota_failover(self):
+        providers = [
+            {'id': 'openai', 'name': 'OpenAI', 'is_active': True, 'low_remaining_alert': True},
+            {'id': 'gemini', 'name': 'Google · Gemini', 'is_active': False, 'low_remaining_alert': False},
+        ]
+        fast = recommend_route("Liste les ports ouverts sur localhost.", providers)
+        self.assertEqual(fast['tier'], 'fast_single')
+        self.assertEqual(fast['switch_suggestion']['to'], 'gemini')
+
+        audit = recommend_route("Audit sécurité complet et plan d'architecture de migration SQLite vers Postgres.", providers)
+        self.assertEqual(audit['tier'], 'multi_expert')
 
 
 if __name__ == '__main__':

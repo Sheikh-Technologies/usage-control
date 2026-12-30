@@ -54,29 +54,28 @@ Vous pouvez basculer en 1 clic via le bouton **`Auto / Clair / Sombre`** dans l�
 
 ---
 
-## 4. Guide d’optimisation des tokens (méthode en 4 réflexes)
+## 4. Guide d’optimisation des tokens (v4.5.0)
 
-### Réflexe 1 — Passez vos prompts longs dans **Master Prompt**
-1. Tapez votre demande naturellement (même longue ou brouillonne).
-2. Observez instantanément le gain : **`Brut X tok → Optimisé Y tok (-Z % économisés)`**.
-3. Choisissez :
-   - **`Optimiser & Envoyer (⌘↩)`** : retire bruit + anti-patterns, structure proprement et ajoute un critère de vérification concis si utile.
-   - **`Compacter max`** : réduction maximale en tokens sans rien ajouter (idéal en fin de session ou sur un quota serré).
-   - **`Copier`** : copie le résultat sans l’envoyer.
+> **Prompt Master :** le dépôt externe `prompt-master` est retiré. Le **Master Prompt intégré** de Usage-control le remplace avec 3 modes locaux (0 coût IA) et un compacteur de session.
 
-Voir [`docs/master-prompt-playbook.md`](./master-prompt-playbook.md) pour les 5 principes détaillés (Anthropic, OpenAI, Karpathy).
+### Réflexe 1 — 3 modes dans **Master Prompt**
+1. Tapez votre demande naturellement (même courte ou brouillonne).
+2. Choisissez :
+   - **`Compact`** : retire bruit, doublons et anti-patterns sans jamais gonfler la taille du prompt.
+   - **`Structuré`** : transforme même une demande courte en brief prêt à l’emploi (**Objectif / Contraintes / Preuve**).
+   - **`Caveman`** : compression maximale pour les quotas serrés.
+3. Bouton **`Compacter`** : extrait un résumé compact de notes/conversation collées (préserve code, chemins, chiffres et erreurs).
 
-### Réflexe 2 — Compactez avant la saturation du contexte
-Dès qu’une session dépasse **75 % de sa fenêtre de contexte**, la qualité des réponses baisse (*context rot*) et chaque nouveau tour coûte plus cher. Le bouton **`Compacter`** prépare `/compact` dans un champ vide. Codex et OpenBot peuvent recevoir la commande directement. Dans T3 Code, vérifiez que le fournisseur la prend en charge avant de valider. Si le champ est occupé ou inaccessible, la commande reste dans le presse-papiers. Le compactage de la conversation dépend de l’application cible.
+### Réflexe 2 — GPU, vitesse par token (`tok/s`) & skills portables
+- **GPU** : utilisation et VRAM lues localement sans droits root (`macOS IOAccelerator`, `nvidia-smi` si présent, `N/D` sinon).
+- **Vitesse (`tok/s`)** : calculée depuis les horodatages locaux réels de Codex, Claude Code et OpenCode (`N/D` si non exposé).
+- **Skills intégrés (6)** : livrés avec Usage-control (`compact-handoff`, `prompt-structurer`, `bug-fix-minimal`, `code-review-strict`, `ui-polish-clean`, `token-budget-mode`) — utilisables en 1 clic (**Insérer / Copier**) même si vous n’avez aucun skill personnel installé.
 
-### Réflexe 3 — Préparez le Handoff sous 10 %
-Quand votre fournisseur actif descend sous **10 %**, cliquez sur **`Handoff`** : Usage-control prépare un prompt structuré en 3 points (état vérifié, changements/preuves, prochaine action exacte) pour basculer sans perte vers un autre modèle.
+### Réflexe 3 — Compacter avant la saturation du contexte
+Dès qu’une session dépasse **75 %**, le bouton **`Compacter`** prépare `/compact`. Si le champ Electron ne révèle pas son texte via Accessibilité, Usage-control colle `/compact` sans valider automatiquement pour ne jamais écraser un brouillon.
 
-### Réflexe 4 — Activez les accélérateurs optionnels selon votre profil
-Dans l’onglet **Économies**, si vous utilisez des agents en ligne de commande (Claude Code, Codex, OpenCode) :
-- **RTK** réduit généralement de 30 % à 80 % le volume des sorties shell (`git`, `rg`, tests) envoyées au modèle.
-- **Graphify** et **Repomix** évitent de faire lire des dizaines de fichiers entiers au modèle.
-- Chaque accélérateur non installé propose un bouton **`Installer`** qui copie sa commande officielle dans le presse-papiers.
+### Réflexe 4 — Préparer le Handoff sous 10 % et vérifier les 4 outils par client
+L’onglet **Économies** vérifie **RTK, Code Mode, Graphify et Repomix** sur chaque client (**Codex**, **T3 / OpenCode**, **Claude Code**, **OpenBot / Gemini**) avec test réel de réécriture des hooks RTK.
 
 ---
 

@@ -9,13 +9,18 @@ from usage_control import (
     _with_usage_metrics,
     build_accelerators,
     build_providers,
+    builtin_skills,
     claude_latest_usage,
+    clients_health,
     codex_latest_usage,
+    compact_text,
     compare,
     detect_extra_providers,
+    gpu_metrics,
     list_skills,
     load_config,
     load_custom_provider_extensions,
+    opencode_latest_usage,
     optimize_prompt,
     prompt_savings_summary,
     recommend_route,
@@ -132,10 +137,14 @@ class TestUsage(unittest.TestCase):
             orig_home = Path.home
             Path.home = classmethod(lambda cls: Path(td))
             try:
-                self.assertTrue(list_skills()[0]['enabled'])
+                def _demo():
+                    return next(s for s in list_skills() if s['name'] == 'demo-skill')
+                self.assertTrue(_demo()['enabled'])
                 self.assertFalse(toggle_skill('demo-skill')['enabled'])
-                self.assertFalse(list_skills()[0]['enabled'])
+                self.assertFalse(_demo()['enabled'])
+                self.assertTrue(_demo()['enabled'] is False)
                 self.assertTrue(toggle_skill('demo-skill')['enabled'])
+                self.assertTrue(_demo()['enabled'])
             finally:
                 Path.home = orig_home
 
@@ -273,6 +282,70 @@ class TestUsage(unittest.TestCase):
 
         audit = recommend_route("Audit sécurité complet et plan d'architecture de migration SQLite vers Postgres.", providers)
         self.assertEqual(audit['tier'], 'multi_expert')
+
+    def test_v45_gpu_metrics_shape_honest(self):
+        g = gpu_metrics()
+        for key in ('available', 'name', 'utilization_pct', 'vram_used_mb', 'vram_total_mb', 'source'):
+            self.assertIn(key, g)
+        if g['available']:
+            if g['utilization_pct'] is not None:
+                self.assertGreaterEqual(g['utilization_pct'], 0.0)
+                self.assertLessEqual(g['utilization_pct'], 100.0)
+
+    def test_v45_codex_and_opencode_token_speed(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rollout = d / 'rollout-1.jsonl'
+            rollout.write_text('\n'.join([
+                json.dumps({'timestamp': '2026-12-30T10:00:00Z', 'type': 'turn_context', 'payload': {'model': 'gpt-test'}}),
+                json.dumps({'timestamp': '2026-12-30T10:00:00Z', 'type': 'event_msg', 'payload': {'type': 'task_started'}}),
+                json.dumps({'timestamp': '2026-12-30T10:00:10Z', 'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {'model_context_window': 200000, 'last_token_usage': {'input_tokens': 1000, 'output_tokens': 300}}}}),
+            ]), encoding='utf-8')
+            codex = codex_latest_usage(sessions_root=d)
+            self.assertEqual(codex['tok_per_sec'], 30.0)
+            self.assertEqual(codex['avg_tok_per_sec'], 30.0)
+
+            db = d / 'opencode.db'
+            con = sqlite3.connect(str(db))
+            con.execute('CREATE TABLE codemode_repl_session (id TEXT)')
+            con.execute('''CREATE TABLE session_v2 (
+                model TEXT, tokens_input INT, tokens_output INT, tokens_reasoning INT,
+                tokens_cache_read INT, cost REAL, time_updated INT, time_created INT,
+                time_busy INT, time_idle INT
+            )''')
+            con.execute('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?)',
+                        ('glm-test', 500, 400, 100, 0, 0.01, 20000, 10000, 10000, 20000))
+            con.commit()
+            con.close()
+            oc = opencode_latest_usage(db_path=db)
+            self.assertEqual(oc['tok_per_sec'], 50.0)
+
+    def test_v45_compact_text_and_structured_master_prompt(self):
+        raw = "Bonjour\n\nMerci beaucoup\nErreur 503 sur /api/admin/session\nErreur 503 sur /api/admin/session\nFix: check Neon branch ready\nD'accord"
+        c = compact_text(raw)
+        self.assertLess(c['tokens_after'], c['tokens_before'])
+        self.assertIn('/api/admin/session', c['compacted'])
+        self.assertNotIn('Bonjour', c['compacted'])
+        self.assertEqual(c['compacted'].count('Erreur 503'), 1)
+
+        st = optimize_prompt("corrige le bug de login", mode='structured')
+        self.assertEqual(st['mode'], 'structured')
+        self.assertEqual(st['prompt_master_status'], 'built-in')
+        self.assertIn('Objectif (Correctif)', st['rewritten'])
+        self.assertIn('Contraintes :', st['rewritten'])
+        self.assertIn('Preuve :', st['rewritten'])
+
+    def test_v45_builtin_portable_skills_and_clients_health(self):
+        bi = builtin_skills()
+        self.assertGreaterEqual(len(bi), 6)
+        names = {s['name'] for s in bi}
+        self.assertIn('compact-handoff', names)
+        self.assertIn('prompt-structurer', names)
+        all_sk = list_skills()
+        self.assertGreaterEqual(len(all_sk), 6)
+        ch = clients_health()
+        c_ids = {c['id'] for c in ch}
+        self.assertEqual(c_ids, {'codex', 't3_opencode', 'claude', 'openbot_gemini'})
 
 
 if __name__ == '__main__':

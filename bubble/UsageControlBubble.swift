@@ -59,6 +59,31 @@ struct SnapshotV4: Decodable {
         let is_quota: Bool?
         let low_alert: Bool?
     }
+    struct GpuInfo: Decodable {
+        let available: Bool?
+        let name: String?
+        let utilization_pct: Double?
+        let vram_used_mb: Int?
+        let vram_total_mb: Int?
+        let source: String?
+    }
+    struct SpeedInfo: Decodable {
+        let tok_per_sec: Double?
+        let avg_tok_per_sec: Double?
+        let source: String?
+        let provider_id: String?
+    }
+    struct ClientHealth: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let rtk: Bool
+        let code_mode: Bool
+        let graphify: Bool
+        let repomix: Bool
+        let score: Int
+        let status: String
+        let note: String
+    }
     struct ProviderInfo: Decodable, Identifiable {
         let id: String
         let name: String
@@ -70,6 +95,9 @@ struct SnapshotV4: Decodable {
         let context_used: Int?
         let context_window: Int?
         let context_pct: Double?
+        let tok_per_sec: Double?
+        let avg_tok_per_sec: Double?
+        let speed_source: String?
         let needs_compact: Bool?
         let low_remaining_alert: Bool?
         let min_remaining_pct: Double?
@@ -96,10 +124,14 @@ struct SnapshotV4: Decodable {
         let message: String?
     }
     struct SkillItem: Decodable, Identifiable {
-        var id: String { name }
+        var id: String { "\(source ?? "local"):\(name)" }
         let name: String
         let source: String?
         let enabled: Bool
+        let builtin: Bool?
+        let is_symlink: Bool?
+        let description: String?
+        let body: String?
     }
 
     let schema_version: String?
@@ -108,17 +140,36 @@ struct SnapshotV4: Decodable {
     let active_provider_mode: String?
     let pinned_provider: String?
     let storage: StorageInfo?
+    let gpu: GpuInfo?
+    let speed: SpeedInfo?
+    let clients: [ClientHealth]?
     let accelerators: [AcceleratorInfo]?
     let savings: SavingsSummary?
     let providers: [ProviderInfo]?
     let alerts: [AlertItem]?
     let compact_alerts: [CompactAlert]?
     let skills: [SkillItem]?
+    let builtin_skills_count: Int?
 }
 
 // MARK: - Master Prompt Engine (Anthropic Context Engineering + OpenAI Reasoning Guide + Karpathy)
 
+enum MasterPromptMode: String, CaseIterable {
+    case compact = "compact"
+    case structured = "structured"
+    case caveman = "caveman"
+
+    var label: String {
+        switch self {
+        case .compact: return "Compact"
+        case .structured: return "Structuré"
+        case .caveman: return "Caveman"
+        }
+    }
+}
+
 struct MasterPromptConfig {
+    var mode: MasterPromptMode = .compact
     var caveman: Bool = false
     var optimumFrontier: Bool = true
     var karpathy: Bool = true
@@ -314,21 +365,24 @@ enum MasterPromptEngine {
         }
         if removedDup { rules.append("Doublons supprimés") }
 
-        let processedLines = config.caveman ? cleanLines.map { applyCavemanLine($0) }.filter { !$0.isEmpty } : cleanLines
-        if config.caveman && processedLines != cleanLines {
+        let processedLines = (config.caveman || config.mode == .caveman) ? cleanLines.map { applyCavemanLine($0) }.filter { !$0.isEmpty } : cleanLines
+        if (config.caveman || config.mode == .caveman) && processedLines != cleanLines {
             rules.append("Caveman")
         }
 
         let rawCompact = processedLines.joined(separator: "\n")
         let compactOnly = rawCompact.isEmpty || estTokens(rawCompact) > tokensBefore ? trimmed : rawCompact
 
-        // 5. Persistent Hard Rules (Optimum-Frontier · Karpathy · Pocock · Ponytail · Kowalski — 0 AI cost)
+        // 5. Persistent Hard Rules (optional) or Structured Brief (replaces retired prompt-master)
         let lower = compactOnly.lowercased()
         let hasExplicitDiscipline = lower.contains("karpathy") || lower.contains("pocock") || lower.contains("ponytail")
             || lower.contains("kowalski") || lower.contains("optimum-frontier")
 
         var rewritten = compactOnly
-        if processedLines.count >= 3 {
+        if config.mode == .structured {
+            rewritten = structuredBrief(compactOnly: compactOnly, intent: intent, config: config)
+            rules.append("Brief structuré")
+        } else if processedLines.count >= 3 {
             let head = processedLines[0]
             let capped = head.prefix(1).uppercased() + head.dropFirst()
             let rest = processedLines.dropFirst().map { $0.hasPrefix("-") ? $0 : "- \($0)" }.joined(separator: "\n")
@@ -339,8 +393,8 @@ enum MasterPromptEngine {
             rewritten = processedLines.count == 2 ? "\(capped)\n\(processedLines[1])" : capped
         }
 
-        // Inject persistent hard rules (compact 1-line) when actionable or Caveman active
-        let isActionable = tokensBefore >= 60 && intent != "Général"
+        // Inject persistent hard rules (compact 1-line) only when long prompt or Caveman mode
+        let isActionable = config.mode != .structured && tokensBefore >= 60 && intent != "Général"
         if !hasExplicitDiscipline && isActionable {
             var parts: [String] = []
             if config.optimumFrontier { parts.append("OF (faits≠hypothèses, 0 push/install/coût sans GO)") }
@@ -348,7 +402,7 @@ enum MasterPromptEngine {
             if config.pocock { parts.append("Pocock (reproduire→test→preuve)") }
             if config.ponytail { parts.append("Ponytail (minimum complet)") }
             if config.kowalski || intent == "UI / UX" { parts.append("Kowalski (UI sobre, contraste, capture)") }
-            if config.caveman { parts.append("Sortie caveman (0 blabla, faits+code)") }
+            if config.caveman || config.mode == .caveman { parts.append("Sortie caveman (0 blabla, faits+code)") }
 
             if !parts.isEmpty {
                 rewritten += "\nRègles : " + parts.joined(separator: " · ") + "."
@@ -356,9 +410,9 @@ enum MasterPromptEngine {
             }
         }
 
-        if rewritten.isEmpty || estTokens(rewritten) > tokensBefore {
+        if config.mode != .structured && (rewritten.isEmpty || estTokens(rewritten) > tokensBefore) {
             rewritten = trimmed
-            rules = ["Original conservé"]
+            rules = ["Déjà optimal"]
         }
         if rules.isEmpty { rules.append("Déjà optimal") }
 
@@ -381,6 +435,85 @@ enum MasterPromptEngine {
             rewritten: rewritten,
             compactOnly: compactOnly
         )
+    }
+
+    static func structuredBrief(compactOnly: String, intent: String, config: MasterPromptConfig) -> String {
+        let trimmed = compactOnly.trimmingCharacters(in: .whitespacesAndNewlines)
+        let goal = trimmed.isEmpty ? "" : (trimmed.prefix(1).uppercased() + trimmed.dropFirst())
+        let proof: String = {
+            switch intent {
+            case "Correctif": return "Reproduire → patch minimal → test ciblé PASS + avant/après."
+            case "UI / UX": return "Contraste lisible, zéro surcharge, responsive et capture."
+            case "Audit": return "Constats prouvés (fichier:ligne), risques classés, verdict PASS/RÉSERVES/FAIL."
+            case "Architecture": return "Options comparées, risques, choix recommandé et étapes bornées."
+            case "Handoff": return "Dépôt, branche, SHA, changements, preuves, limites et prochaine action."
+            case "Produit / Lancement": return "Cible, offre, canal prioritaire, métrique et risques."
+            case "Développement": return "Implémentation minimale complète, tests ciblés PASS et diff propre."
+            case "Multi-chantiers": return "Ordre de priorité avec preuve courte par point."
+            default: return "Résultat vérifiable, hypothèses explicites et limites restantes."
+            }
+        }()
+        var extras: [String] = []
+        if config.karpathy { extras.append("Karpathy") }
+        if config.pocock { extras.append("Pocock") }
+        if config.ponytail { extras.append("Ponytail") }
+        if config.kowalski || intent == "UI / UX" { extras.append("Kowalski") }
+        let suffix = extras.isEmpty ? "" : " · " + extras.joined(separator: "/")
+        return """
+        Objectif (\(intent)) : \(goal)
+        Contraintes : Préserver l’existant · zéro push/install/coût sans GO\(suffix).
+        Preuve : \(proof)
+        """
+    }
+
+    static func compactSessionText(_ raw: String, maxLines: Int = 14) -> (text: String, before: Int, after: Int, savedPct: Double) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", 0, 0, 0) }
+        let before = estTokens(trimmed)
+        let rawLines = trimmed.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        var seen = Set<String>()
+        var priority: [String] = []
+        var other: [String] = []
+        var code: [String] = []
+        var inCode = false
+        let keyPat = #"(/[\w./-]+|`[^`]+`|\b\d+(?:[.,]\d+)?\s*(?:%|€|\$|CHF|tok|ms|s|Go|MB|GB)\b|\b(?:erreur|bug|fail|pass|ok|bloqu\w*|todo|reste|objectif|contrainte|preuve|sha|commit|branche|décision|action)\b)"#
+        let noisePat = #"^(?:bonjour|bonsoir|salut|coucou|merci|hello|hi|hey|ok|parfait|super|d['’]accord|compris|entendu|bien sûr|voici)[\s,!.:]*$"#
+        for line in rawLines {
+            if line.hasPrefix("```") {
+                inCode.toggle()
+                code.append(line)
+                continue
+            }
+            if inCode {
+                if code.count < 12 { code.append(String(line.prefix(140))) }
+                continue
+            }
+            if matchesWord(line, noisePat) { continue }
+            var norm = line
+            for pat in fillerPatterns { norm = norm.replacingOccurrences(of: pat, with: "", options: .regularExpression) }
+            for (pat, repl) in compressReplacements { norm = norm.replacingOccurrences(of: pat, with: repl, options: .regularExpression) }
+            norm = norm.components(separatedBy: .whitespaces).filter { !$0.isEmpty }.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " ,;"))
+            guard norm.count >= 3 else { continue }
+            let key = norm.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            if matchesWord(norm, keyPat) { priority.append(norm) } else { other.append(norm) }
+        }
+        var selected: [String] = []
+        for item in priority + other {
+            if selected.count >= maxLines { break }
+            selected.append(item.hasPrefix("-") ? item : "- \(item)")
+        }
+        if !code.isEmpty { selected.append(contentsOf: code.prefix(12)) }
+        var out = selected.isEmpty ? trimmed : "Contexte compacté :\n" + selected.joined(separator: "\n")
+        if estTokens(out) > before && !selected.isEmpty {
+            let plain = selected.map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : $0 }.joined(separator: "\n")
+            out = estTokens(plain) <= before ? plain : trimmed
+        }
+        let after = estTokens(out)
+        let saved = max(0, before - after)
+        let pct = before > 0 ? (Double(saved) / Double(before)) * 100.0 : 0.0
+        return (out, before, after, pct)
     }
 
     static func handoffPrompt(provider: String, window: String, remainingPct: Double) -> String {
@@ -552,7 +685,13 @@ final class UsageControlVM: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var hasAccessibility: Bool = AXIsProcessTrusted()
 
-    // Persistent Master Prompt hard rules (0 AI cost, saved in UserDefaults)
+    // Persistent Master Prompt mode & rules (0 AI cost, saved in UserDefaults)
+    @Published var mpMode: MasterPromptMode = MasterPromptMode(rawValue: UserDefaults.standard.string(forKey: "uc_mp_mode") ?? "compact") ?? .compact {
+        didSet {
+            UserDefaults.standard.set(mpMode.rawValue, forKey: "uc_mp_mode")
+            mpCaveman = (mpMode == .caveman)
+        }
+    }
     @Published var mpCaveman: Bool = UserDefaults.standard.bool(forKey: "uc_mp_caveman") {
         didSet { UserDefaults.standard.set(mpCaveman, forKey: "uc_mp_caveman") }
     }
@@ -584,7 +723,7 @@ final class UsageControlVM: ObservableObject {
     var onSendToTargetApp: ((String, Bool) -> Void)?
     var canCompactHost: Bool {
         let host = targetAppName == "Auto (IA)" || targetAppName == "App active" ? activeHostAppName : targetAppName
-        return ["Codex", "T3 Code", "OpenBot"].contains(host)
+        return ["Codex", "T3 Code", "OpenBot", "Claude", "Cursor"].contains(host)
     }
     var onRecordPromptStat: ((Int, Int, String) -> Void)?
     var onRequestAccessibility: (() -> Void)?
@@ -612,12 +751,13 @@ final class UsageControlVM: ObservableObject {
     }
 
     var hasSkills: Bool {
-        !(snapshot?.skills ?? []).isEmpty
+        true
     }
 
     var analysis: MasterPromptAnalysis {
         let cfg = MasterPromptConfig(
-            caveman: mpCaveman,
+            mode: mpMode,
+            caveman: mpCaveman || mpMode == .caveman,
             optimumFrontier: mpOptimumFrontier,
             karpathy: mpKarpathy,
             pocock: mpPocock,
@@ -625,6 +765,19 @@ final class UsageControlVM: ObservableObject {
             kowalski: mpKowalski
         )
         return MasterPromptEngine.analyzeAndRewrite(draftPrompt, config: cfg)
+    }
+
+    var gpuShortLabel: String? {
+        guard let g = snapshot?.gpu, g.available == true else { return nil }
+        if let u = g.utilization_pct { return "GPU \(Int(round(u)))%" }
+        return nil
+    }
+
+    var speedShortLabel: String? {
+        if let s = snapshot?.speed?.tok_per_sec ?? activeProvider?.tok_per_sec {
+            return "\(Int(round(s))) t/s"
+        }
+        return nil
     }
 
     func formatK(_ n: Int) -> String {
@@ -862,7 +1015,7 @@ struct CompactBarView: View {
                 .fill(t.border)
                 .frame(width: 1, height: 16)
 
-            // 2. Plain-language Token Savings
+            // 2. Plain-language Token Savings + Live GPU / Speed
             Button(action: {
                 vm.selectedTab = 2
                 if !vm.drawerOpen { vm.onToggleDrawer?() }
@@ -875,6 +1028,33 @@ struct CompactBarView: View {
             }
             .buttonStyle(.plain)
             .help("Voir le détail réel des tokens économisés")
+
+            if let gpuLbl = vm.gpuShortLabel {
+                Button(action: {
+                    vm.selectedTab = 1
+                    if !vm.drawerOpen { vm.onToggleDrawer?() }
+                }) {
+                    Text(gpuLbl)
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(t.chipBg)
+                        .foregroundColor(t.textSecondary)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help("Utilisation GPU locale (réel)")
+            }
+
+            if let spLbl = vm.speedShortLabel {
+                Text(spLbl)
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(t.emerald)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Vitesse de génération mesurée (tokens/s)")
+            }
 
             Spacer(minLength: 4)
 
@@ -1077,32 +1257,24 @@ struct CockpitDrawerView: View {
         let res = vm.analysis
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Prompt brut (0 coût IA)")
+                Text("Master Prompt (0 coût IA · remplace prompt-master)")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(t.textSecondary)
                 Spacer()
-                // Persistent Standard / Caveman mode toggle
+                // 3-mode toggle: Compact | Structuré | Caveman
                 HStack(spacing: 2) {
-                    Button(action: { vm.mpCaveman = false }) {
-                        Text("Standard")
-                            .font(.system(size: 10.5, weight: !vm.mpCaveman ? .semibold : .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(!vm.mpCaveman ? t.chipBgStrong : Color.clear)
-                            .foregroundColor(!vm.mpCaveman ? t.textPrimary : t.textMuted)
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    ForEach(MasterPromptMode.allCases, id: \.self) { m in
+                        Button(action: { vm.mpMode = m }) {
+                            Text(m.label)
+                                .font(.system(size: 10.5, weight: vm.mpMode == m ? .semibold : .medium))
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2.5)
+                                .background(vm.mpMode == m ? (m == .caveman ? t.emerald.opacity(0.20) : t.chipBgStrong) : Color.clear)
+                                .foregroundColor(vm.mpMode == m ? (m == .caveman ? t.emerald : t.textPrimary) : t.textMuted)
+                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                    Button(action: { vm.mpCaveman = true }) {
-                        Text("Caveman")
-                            .font(.system(size: 10.5, weight: vm.mpCaveman ? .semibold : .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(vm.mpCaveman ? t.emerald.opacity(0.20) : Color.clear)
-                            .foregroundColor(vm.mpCaveman ? t.emerald : t.textMuted)
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
                 }
                 .padding(2)
                 .background(t.chipBg)
@@ -1247,15 +1419,15 @@ struct CockpitDrawerView: View {
                 .disabled(vm.isBusy || vm.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button(action: {
-                    let out = vm.analysis
-                    guard !out.compactOnly.isEmpty else { return }
-                    vm.onRecordPromptStat?(out.tokensBefore, out.compactTokens, out.intent)
-                    vm.draftPrompt = out.compactOnly
+                    let c = MasterPromptEngine.compactSessionText(vm.draftPrompt)
+                    guard !c.text.isEmpty else { return }
+                    vm.onRecordPromptStat?(c.before, c.after, "Compact")
+                    vm.draftPrompt = c.text
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(out.compactOnly, forType: .string)
-                    vm.promptFeedback = "Compacté max : \(out.tokensBefore)→\(out.compactTokens) tok (-\(Int(round(out.compactSavedPct))) %) copié."
+                    NSPasteboard.general.setString(c.text, forType: .string)
+                    vm.promptFeedback = "Compacté : \(c.before)→\(c.after) tok (-\(Int(round(c.savedPct))) %) copié."
                 }) {
-                    Text("Compacter max")
+                    Text("Compacter")
                         .font(.system(size: 11.5, weight: .medium))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
@@ -1366,6 +1538,68 @@ struct CockpitDrawerView: View {
                 .padding(.vertical, 7)
                 .background(t.chipBg)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.amber.opacity(0.35), lineWidth: 0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            // Live System strip: GPU & Token Throughput (real measurements, honest N/D)
+            let gpu = vm.snapshot?.gpu
+            let sp = vm.snapshot?.speed
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(gpu?.available == true ? (gpu?.name ?? "GPU local") : "GPU local")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(t.textMuted)
+                        .lineLimit(1)
+                    if gpu?.available == true, let util = gpu?.utilization_pct {
+                        HStack(spacing: 6) {
+                            Text("\(Int(round(util))) %")
+                                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                .foregroundColor(util >= 85 ? t.amber : t.textPrimary)
+                            if let used = gpu?.vram_used_mb, let tot = gpu?.vram_total_mb, tot > 0 {
+                                Text("\(used)/\(tot) Mo")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundColor(t.textSecondary)
+                            }
+                        }
+                    } else {
+                        Text("N/D")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(t.textMuted)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(t.card)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.borderSubtle, lineWidth: 0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Vitesse tokens")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(t.textMuted)
+                    if let tps = sp?.tok_per_sec ?? vm.activeProvider?.tok_per_sec {
+                        HStack(spacing: 5) {
+                            Text(String(format: "%.1f tok/s", tps))
+                                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                .foregroundColor(t.emerald)
+                            if let avg = sp?.avg_tok_per_sec ?? vm.activeProvider?.avg_tok_per_sec {
+                                Text(String(format: "moy %.0f", avg))
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundColor(t.textSecondary)
+                            }
+                        }
+                    } else {
+                        Text("N/D (session)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(t.textMuted)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(t.card)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.borderSubtle, lineWidth: 0.8))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
@@ -1481,6 +1715,11 @@ struct CockpitDrawerView: View {
                     .font(.system(size: 10.5))
                     .foregroundColor(t.textMuted)
                 Spacer()
+                if let tps = p.tok_per_sec {
+                    Text(String(format: "%.1f tok/s", tps))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundColor(t.emerald)
+                }
                 if let ctx = p.context_pct {
                     Text("Contexte : \(Int(round(ctx))) %")
                         .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -1595,6 +1834,35 @@ struct CockpitDrawerView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.borderSubtle, lineWidth: 1))
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
+                    if let clients = vm.snapshot?.clients, !clients.isEmpty {
+                        Text("Vérification par client (Codex · T3/OpenCode · Claude · OpenBot)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(t.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                        ForEach(clients) { c in
+                            HStack(spacing: 8) {
+                                Text(c.name)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(t.textPrimary)
+                                    .frame(width: 112, alignment: .leading)
+                                toolPill("RTK", ok: c.rtk)
+                                toolPill("CM", ok: c.code_mode)
+                                toolPill("Gr", ok: c.graphify)
+                                toolPill("Rx", ok: c.repomix)
+                                Spacer()
+                                Text(c.status)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(c.score == 4 ? t.emerald : t.amber)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(t.card)
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.borderSubtle, lineWidth: 0.7))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .help(c.note)
+                        }
+                    }
                 }
             }
 
@@ -1632,13 +1900,27 @@ struct CockpitDrawerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    // MARK: Tab 3 — Skills (Shown only when local skills exist)
+    private func toolPill(_ label: String, ok: Bool) -> some View {
+        Text(label)
+            .font(.system(size: 9.5, weight: .semibold))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(ok ? t.emerald.opacity(0.16) : t.crimson.opacity(0.14))
+            .foregroundColor(ok ? t.emerald : t.crimson)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+    }
+
+    // MARK: Tab 3 — Skills (Portable built-in skills + detected local skills)
 
     private var skillsTab: some View {
         let allSkills = vm.snapshot?.skills ?? []
         let filtered = allSkills.filter {
-            vm.skillSearch.isEmpty || $0.name.lowercased().contains(vm.skillSearch.lowercased())
+            vm.skillSearch.isEmpty
+                || $0.name.lowercased().contains(vm.skillSearch.lowercased())
+                || ($0.description ?? "").lowercased().contains(vm.skillSearch.lowercased())
         }
+        let builtins = filtered.filter { $0.builtin == true }
+        let locals = filtered.filter { $0.builtin != true }
         let activeCount = allSkills.filter { $0.enabled }.count
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -1663,26 +1945,110 @@ struct CockpitDrawerView: View {
             }
 
             ScrollView {
-                LazyVStack(spacing: 5) {
-                    ForEach(filtered) { sk in
-                        HStack {
-                            Text(sk.name)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(sk.enabled ? t.textPrimary : t.textMuted)
-                            Spacer()
-                            Toggle("", isOn: Binding(
-                                get: { sk.enabled },
-                                set: { _ in vm.onToggleSkill?(sk.name) }
-                            ))
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                            .labelsHidden()
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if !builtins.isEmpty {
+                        Text("Intégrés (portables — fonctionnent partout sans installation)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(t.textMuted)
+                        ForEach(builtins) { sk in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sk.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(t.textPrimary)
+                                    if let desc = sk.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(t.textSecondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                                Button(action: {
+                                    if let body = sk.body {
+                                        vm.draftPrompt = body
+                                        vm.selectedTab = 0
+                                        vm.promptFeedback = "Skill \(sk.name) inséré."
+                                    }
+                                }) {
+                                    Text("Insérer")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3.5)
+                                        .background(t.neutralButton)
+                                        .foregroundColor(t.textPrimary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                Button(action: {
+                                    if let body = sk.body {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(body, forType: .string)
+                                        vm.promptFeedback = "Skill \(sk.name) copié."
+                                    }
+                                }) {
+                                    Text("Copier")
+                                        .font(.system(size: 10.5))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3.5)
+                                        .background(t.chipBg)
+                                        .foregroundColor(t.textSecondary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(t.card)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(t.borderSubtle, lineWidth: 0.8))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(t.card)
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.borderSubtle, lineWidth: 0.7))
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+
+                    if !locals.isEmpty {
+                        Text("Locaux détectés (\(locals.count))")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(t.textMuted)
+                            .padding(.top, builtins.isEmpty ? 0 : 4)
+                        ForEach(locals) { sk in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 5) {
+                                        Text(sk.name)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundColor(sk.enabled ? t.textPrimary : t.textMuted)
+                                        if let src = sk.source {
+                                            Text(src)
+                                                .font(.system(size: 9))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(t.chipBg)
+                                                .foregroundColor(t.textMuted)
+                                                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                                        }
+                                    }
+                                    if let desc = sk.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(t.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { sk.enabled },
+                                    set: { _ in vm.onToggleSkill?(sk.name) }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .labelsHidden()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(t.card)
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(t.borderSubtle, lineWidth: 0.7))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
                     }
                 }
             }
@@ -2176,11 +2542,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
             guard let self else { return }
-            guard clipboard.changeCount == revision, self.focusedComposerValue(app) == "" else {
+            let val = self.focusedComposerValue(app)
+            let isConfirmedEmpty = (val == "")
+            let isUnreadableElectron = (val == nil && isCompact)
+            guard clipboard.changeCount == revision, isConfirmedEmpty || isUnreadableElectron else {
                 self.vm.isBusy = false
                 if clipboard.changeCount != revision {
                     self.vm.promptFeedback = "Presse-papiers modifié. Brouillon conservé."
-                } else if self.focusedComposerValue(app) != nil {
+                } else if val != nil {
                     self.vm.promptFeedback = "Champ occupé. Brouillon conservé et texte copié."
                 } else {
                     self.vm.promptFeedback = "Champ non confirmé. " + fallback
@@ -2191,9 +2560,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.key(9, flags: .maskCommand)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                 self.vm.isBusy = false
+                if isUnreadableElectron {
+                    self.vm.promptFeedback = "/compact collé dans \(target) — vérifie puis appuie sur Entrée."
+                    return
+                }
                 guard autoEnter else { return }
                 if isCompact && target == "T3 Code" {
-                    self.vm.promptFeedback = "Vérifie la commande dans T3 Code avant validation."
+                    self.vm.promptFeedback = "/compact collé dans T3 Code — appuie sur Entrée pour valider."
                     return
                 }
                 guard self.focusedComposerValue(app) == text else {
@@ -2476,7 +2849,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             proc.arguments = [script, "--json"]
             var env = ProcessInfo.processInfo.environment
             let home = FileManager.default.homeDirectoryForCurrentUser.path
-            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            var pathParts = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+            let nvmDir = "\(home)/.nvm/versions/node"
+            if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmDir) {
+                for ver in versions.sorted(by: >) {
+                    pathParts.append("\(nvmDir)/\(ver)/bin")
+                }
+            }
+            env["PATH"] = pathParts.joined(separator: ":")
             proc.environment = env
             let pipe = Pipe()
             proc.standardOutput = pipe

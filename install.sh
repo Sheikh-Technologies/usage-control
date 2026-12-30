@@ -45,6 +45,10 @@ fi
 if [ -f "${SCRIPT_DIR}/assets/MenuBarIcon@2x.png" ]; then
   cp "${SCRIPT_DIR}/assets/MenuBarIcon@2x.png" "${OUT_APP}/Contents/Resources/MenuBarIcon@2x.png"
 fi
+if [ -d "${SCRIPT_DIR}/skills" ]; then
+  mkdir -p "${OUT_APP}/Contents/Resources/skills"
+  cp "${SCRIPT_DIR}/skills/"*.md "${OUT_APP}/Contents/Resources/skills/"
+fi
 if [ -d "${SCRIPT_DIR}/assets/providers" ]; then
   mkdir -p "${OUT_APP}/Contents/Resources/providers"
   cp "${SCRIPT_DIR}/assets/providers/"*.png "${OUT_APP}/Contents/Resources/providers/"
@@ -59,8 +63,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.sheikhtechnologies.usage-control</string>
   <key>CFBundleName</key><string>Usage-control</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>4.4.1</string>
-  <key>CFBundleShortVersionString</key><string>4.4.1</string>
+  <key>CFBundleVersion</key><string>4.5.0</string>
+  <key>CFBundleShortVersionString</key><string>4.5.0</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>

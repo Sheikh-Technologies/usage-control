@@ -21,7 +21,7 @@ open bubble/UsageControlBubble.app
 
 ### Autorisation Accessibilité (optionnelle)
 - **Sans autorisation** : toutes les fonctions marchent (quotas, Master Prompt, compteur d’économies, copie en 1 clic `⌘V`).
-- **Avec autorisation** (*Réglages Système → Confidentialité et sécurité → Accessibilité → Usage-control*) : la barre suit automatiquement le champ de texte actif et **`Optimiser & Envoyer (⌘↩)`** colle et envoie directement votre prompt dans l’application cible.
+- **Avec autorisation** (*Réglages Système → Confidentialité et sécurité → Accessibilité → Usage-control*) : la barre suit automatiquement le champ de texte actif et **`Optimiser & Envoyer (⌘↩)`** colle le prompt dans un champ vide et tente l’envoi après vérification du texte. En cas de doute, le brouillon est conservé. Les tokens sont estimés localement.
 
 ---
 
@@ -34,7 +34,7 @@ open bubble/UsageControlBubble.app
 | Zone | Rôle | Action au clic |
 | :--- | :--- | :--- |
 | **Fournisseur actif** (`● Gemini · Actif ▾`) | Affiche le fournisseur IA en cours d’utilisation. Pastille verte (OK), ambre (`≤ 25 %` ou contexte `≥ 75 %`), rouge (`≤ 10 %`). | Choisir manuellement un fournisseur ou revenir en **Automatique**. |
-| **Action rapide** (`Handoff` / `Compacter` / `1 bas`) | `Handoff` rouge apparaît **uniquement** si le fournisseur actif est `≤ 10 %`. `Compacter` apparaît si le contexte dépasse `75 %`. `1 bas` reste discret si un autre fournisseur inactif est bas. | Génère un prompt de passation, copie `/compact`, ou ouvre l’onglet **Fournisseurs**. |
+| **Actions rapides** | Codex, T3 Code et OpenBot proposent « Compacter » à tout moment. Une alerte signale un contexte chargé. « Handoff » apparaît si le quota actif descend à 10 % ou moins. |
 | **Compteur d’économies** (`X tok économisés`) | Cumule uniquement les économies **réellement mesurées** (Master Prompt + RTK si installé). | Ouvre l’onglet **Économies**. |
 | **App d’ancrage** (`OpenBot ▾`) | Indique sur quelle fenêtre la barre se positionne. | Changer d’app (`Cursor`, `Claude`, `Codex`, `Terminal`, `App active`…) ou **Épingler partout**. |
 | **Ouverture cockpit** (`≡`) | Déplie ou replie les 3 (ou 4) onglets du cockpit. | Ouvre / ferme le tiroir. |
@@ -67,7 +67,7 @@ Vous pouvez basculer en 1 clic via le bouton **`Auto / Clair / Sombre`** dans l�
 Voir [`docs/master-prompt-playbook.md`](./master-prompt-playbook.md) pour les 5 principes détaillés (Anthropic, OpenAI, Karpathy).
 
 ### Réflexe 2 — Compactez avant la saturation du contexte
-Dès qu’une session dépasse **75 % de sa fenêtre de contexte**, la qualité des réponses baisse (*context rot*) et chaque nouveau tour coûte plus cher. Utilisez le bouton **`Compacter`** (copie `/compact`) ou ouvrez une session neuve.
+Dès qu’une session dépasse **75 % de sa fenêtre de contexte**, la qualité des réponses baisse (*context rot*) et chaque nouveau tour coûte plus cher. Le bouton **`Compacter`** prépare `/compact` dans un champ vide. Codex et OpenBot peuvent recevoir la commande directement. Dans T3 Code, vérifiez que le fournisseur la prend en charge avant de valider. Si le champ est occupé ou inaccessible, la commande reste dans le presse-papiers. Le compactage de la conversation dépend de l’application cible.
 
 ### Réflexe 3 — Préparez le Handoff sous 10 %
 Quand votre fournisseur actif descend sous **10 %**, cliquez sur **`Handoff`** : Usage-control prépare un prompt structuré en 3 points (état vérifié, changements/preuves, prochaine action exacte) pour basculer sans perte vers un autre modèle.

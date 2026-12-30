@@ -119,7 +119,7 @@ def record_prompt_stat(tokens_before, tokens_after, intent='Général'):
     """Persist anonymous token counts only (never prompt text, never responses)."""
     before = max(0, int(tokens_before))
     after = max(0, int(tokens_after))
-    saved = max(0, before - after)
+    saved = before - after
     pct = round(100.0 * saved / before, 1) if before > 0 else 0.0
     ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
     con = _init_metrics_db()
@@ -140,23 +140,35 @@ def prompt_savings_summary():
         con = _init_metrics_db()
         try:
             today = datetime.date.today().isoformat()
-            cnt, tot_b, tot_a, tot_s = con.execute(
-                'SELECT COUNT(*), COALESCE(SUM(tokens_before),0), COALESCE(SUM(tokens_after),0), COALESCE(SUM(saved_tokens),0) FROM prompt_stats'
+            cnt, tot_b, tot_a, tot_s, bloat_cnt = con.execute(
+                'SELECT COUNT(*), COALESCE(SUM(tokens_before),0), COALESCE(SUM(tokens_after),0), COALESCE(SUM(saved_tokens),0), COALESCE(SUM(CASE WHEN tokens_after > tokens_before THEN 1 ELSE 0 END),0) FROM prompt_stats'
             ).fetchone()
-            day_cnt, day_b, day_s = con.execute(
-                'SELECT COUNT(*), COALESCE(SUM(tokens_before),0), COALESCE(SUM(saved_tokens),0) FROM prompt_stats WHERE ts LIKE ?',
+            day_cnt, day_b, day_a, day_s = con.execute(
+                'SELECT COUNT(*), COALESCE(SUM(tokens_before),0), COALESCE(SUM(tokens_after),0), COALESCE(SUM(saved_tokens),0) FROM prompt_stats WHERE ts LIKE ?',
                 (today + '%',),
             ).fetchone()
+            tot_b = int(tot_b or 0)
+            tot_a = int(tot_a or 0)
+            net_s = tot_b - tot_a
+            day_b = int(day_b or 0)
+            day_a = int(day_a or 0)
+            day_net_s = day_b - day_a
             return {
                 'count': int(cnt or 0),
-                'total_before': int(tot_b or 0),
-                'total_after': int(tot_a or 0),
+                'total_before': tot_b,
+                'total_after': tot_a,
                 'saved_tokens': int(tot_s or 0),
-                'saved_pct': round(100.0 * tot_s / tot_b, 1) if tot_b else 0.0,
+                'saved_pct': round(100.0 * int(tot_s or 0) / tot_b, 1) if tot_b else 0.0,
+                'net_saved_tokens': net_s,
+                'net_saved_pct': round(100.0 * net_s / tot_b, 1) if tot_b else 0.0,
+                'bloat_count': int(bloat_cnt or 0),
                 'today_count': int(day_cnt or 0),
-                'today_before': int(day_b or 0),
+                'today_before': day_b,
+                'today_after': day_a,
                 'today_saved': int(day_s or 0),
-                'today_pct': round(100.0 * day_s / day_b, 1) if day_b else 0.0,
+                'today_pct': round(100.0 * int(day_s or 0) / day_b, 1) if day_b else 0.0,
+                'today_net_saved': day_net_s,
+                'today_net_pct': round(100.0 * day_net_s / day_b, 1) if day_b else 0.0,
                 'source': 'Mesuré (Master Prompt local)',
             }
         finally:
@@ -263,6 +275,7 @@ def rtk_sqlite_breakdown(db_path=None):
         byp_cnt = byp_in = 0
         today = datetime.date.today().isoformat()
         day_cnt = day_in = day_sav = 0
+        day_byp_cnt = day_byp_in = 0
 
         for ts, rtk_cmd, inp, outp, sav in cur.execute(
             'SELECT timestamp, rtk_cmd, input_tokens, output_tokens, saved_tokens FROM commands'
@@ -276,7 +289,8 @@ def rtk_sqlite_breakdown(db_path=None):
             tot_out += outp
             tot_sav += sav
 
-            if cmd.startswith('rtk bypass') or cmd.startswith('rtk proxy') or cmd.startswith('rtk:passthrough'):
+            is_bypass = cmd.startswith('rtk bypass') or cmd.startswith('rtk proxy') or cmd.startswith('rtk:passthrough')
+            if is_bypass:
                 byp_cnt += 1
                 byp_in += inp
             else:
@@ -288,6 +302,12 @@ def rtk_sqlite_breakdown(db_path=None):
                 day_cnt += 1
                 day_in += inp
                 day_sav += sav
+                if is_bypass:
+                    day_byp_cnt += 1
+                    day_byp_in += inp
+
+        bypass_pct = round(100.0 * byp_in / tot_in, 2) if tot_in else 0.0
+        today_bypass_pct = round(100.0 * day_byp_in / day_in, 2) if day_in else 0.0
 
         return {
             'total_commands': tot_cnt,
@@ -301,12 +321,16 @@ def rtk_sqlite_breakdown(db_path=None):
             'filtered_pct': round(100.0 * flt_sav / flt_in, 2) if flt_in else 0.0,
             'bypass_proxy_commands': byp_cnt,
             'bypass_proxy_input': byp_in,
-            'bypass_proxy_pct': round(100.0 * byp_in / tot_in, 2) if tot_in else 0.0,
+            'bypass_proxy_pct': bypass_pct,
             'today_date': today,
             'today_commands': day_cnt,
             'today_input': day_in,
             'today_saved': day_sav,
             'today_pct': round(100.0 * day_sav / day_in, 2) if day_in else 0.0,
+            'today_bypass_commands': day_byp_cnt,
+            'today_bypass_input': day_byp_in,
+            'today_bypass_pct': today_bypass_pct,
+            'bypass_alert': (today_bypass_pct > 20.0) if day_in else (bypass_pct > 20.0),
         }
     finally:
         con.close()
@@ -578,13 +602,20 @@ def gemini_local_usage(gemini_root=None):
     cli_root = home_gemini / 'antigravity-cli'
     ide_root = home_gemini / 'antigravity-ide'
     gemini_cli_tmp = home_gemini / 'tmp'
+    t3_acp_dirs = []
+    if gemini_root is None:
+        t3_base = Path.home() / '.t3/userdata/providers/antigravity'
+        if t3_base.is_dir():
+            for cand in sorted(t3_base.glob('*/antigravity-acp')):
+                if cand.is_dir():
+                    t3_acp_dirs.append(cand)
     oauth_candidates = [
         acp_root / 'antigravity-oauth-token',
         home_gemini / 'oauth_creds.json',
         home_gemini / 'settings.json',
-    ]
+    ] + [d / 'antigravity-oauth-token' for d in t3_acp_dirs]
     has_oauth = any(p.is_file() for p in oauth_candidates)
-    has_antigravity = any(p.is_dir() for p in (acp_root, cli_root, ide_root))
+    has_antigravity = any(p.is_dir() for p in (acp_root, cli_root, ide_root)) or bool(t3_acp_dirs)
     if not (has_oauth or has_antigravity or gemini_cli_tmp.is_dir()):
         return None
     now = time.time()
@@ -596,6 +627,9 @@ def gemini_local_usage(gemini_root=None):
         (cli_root / 'conversations', True),
         (gemini_cli_tmp, True),
     ]
+    for d in t3_acp_dirs:
+        scan_targets.append((d / 'conversations', True))
+        scan_targets.append((d / 'brain', False))
     for scan_dir, count_sessions in scan_targets:
         if not scan_dir.is_dir():
             continue
@@ -880,9 +914,33 @@ def est_tokens(text):
     return max(1, math.ceil(len(trimmed) / 3.8))
 
 
+_MP_CAVEMAN_PATTERNS = [
+    (re.compile(r"\b(qui est|qui sont|c['’]est|il y a|est-ce que|ce que|cela va|ça va|that is|there is|in order to)\b\s*", re.IGNORECASE), ''),
+    (re.compile(r"\b(de la|de l['’]|des|du|au|aux|le|la|les|un|une|the|a|an)\b\s+", re.IGNORECASE), ''),
+    (re.compile(r"\bl['’]", re.IGNORECASE), ''),
+]
+
+
+def _apply_caveman_line(line):
+    tokens = line.split('`')
+    out = []
+    for idx, chunk in enumerate(tokens):
+        if idx % 2 == 1:
+            out.append(f'`{chunk}`')
+            continue
+        seg = chunk
+        for pat, repl in _MP_CAVEMAN_PATTERNS:
+            seg = pat.sub(repl, seg)
+        out.append(seg)
+    return ' '.join(''.join(out).split())
+
+
 def detect_prompt_intent(text):
     l = (text or '').lower()
-    if re.search(r'\b(handoff|passation|reprise)\b', l):
+    has_list = '\n-' in l or '\n•' in l or '\n1.' in l
+    if re.search(r'\b(handoff|passation)\b', l):
+        return 'Handoff'
+    if not has_list and re.search(r'\breprise\b', l) and not re.search(r'\b(bug|ui|ux|plan|cr[ée]e\w*|logiciel|commercialis\w*)\b', l):
         return 'Handoff'
     if re.search(r'\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*|r[ée]par\w*|marche\s+pas|fonctionn\w*\s+pas)\b', l):
         return 'Correctif'
@@ -896,11 +954,22 @@ def detect_prompt_intent(text):
         return 'Architecture'
     if re.search(r'\b(cr[ée]e\w*|ajoute\w*|impl[ée]ment\w*|build|pr[ée]par\w*|install\w*|finir|finalis\w*|terminer|achev\w*|avancer|travailler sur|logiciel|application|app|site|code|refactor\w*|d[ée]ploy\w*|migr\w*)\b', l):
         return 'Développement'
+    if has_list:
+        return 'Multi-chantiers'
     return 'Général'
 
 
-def optimize_prompt(raw):
-    """Local, deterministic Master Prompt optimizer (mirrors SwiftUI MasterPromptEngine)."""
+def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False):
+    """Local, deterministic Master Prompt optimizer (0 AI cost, compact-only by default)."""
+    cfg = {
+        'optimum_frontier': True,
+        'karpathy': True,
+        'pocock': True,
+        'ponytail': True,
+        'kowalski': False,
+    }
+    if isinstance(rules_cfg, dict):
+        cfg.update(rules_cfg)
     trimmed = (raw or '').strip()
     if not trimmed:
         return {
@@ -977,38 +1046,47 @@ def optimize_prompt(raw):
     if removed_dup:
         rules.append('Doublons supprimés')
 
-    raw_compact = '\n'.join(clean_lines)
+    processed_lines = [x for x in (_apply_caveman_line(l) for l in clean_lines) if x] if caveman else clean_lines
+    if caveman and processed_lines != clean_lines:
+        rules.append('Caveman')
+
+    raw_compact = '\n'.join(processed_lines)
     compact_only = (raw_compact[0].upper() + raw_compact[1:]) if raw_compact else ''
     lower = compact_only.lower()
-    has_discipline = any(k in lower for k in ('karpathy', 'pocock', 'ponytail', 'kowalski', 'test', 'vérif', 'verif', 'preuve', 'capture', 'diff'))
+    has_explicit_discipline = any(k in lower for k in ('karpathy', 'pocock', 'ponytail', 'kowalski', 'optimum-frontier'))
 
-    if len(clean_lines) >= 3:
-        head = clean_lines[0]
+    if len(processed_lines) >= 3:
+        head = processed_lines[0]
         capped = head[0].upper() + head[1:] if len(head) > 1 else head.upper()
-        rest = '\n'.join(l if l.startswith('-') else f'- {l}' for l in clean_lines[1:])
+        rest = '\n'.join(l if l.startswith('-') else f'- {l}' for l in processed_lines[1:])
         rewritten = f'{capped}\n{rest}'
         rules.append('Structure concise')
-    elif clean_lines:
-        first = clean_lines[0]
+    elif processed_lines:
+        first = processed_lines[0]
         capped = first[0].upper() + first[1:] if len(first) > 1 else first.upper()
-        rewritten = f'{capped}\n{clean_lines[1]}' if len(clean_lines) == 2 else capped
+        rewritten = f'{capped}\n{processed_lines[1]}' if len(processed_lines) == 2 else capped
     else:
         rewritten = compact_only
 
-    if not has_discipline and tokens_before >= 12 and intent != 'Général':
-        discipline_map = {
-            'Correctif': 'Règles : Pocock (reproduire → test ciblé) · Karpathy (patch minimal).',
-            'Développement': 'Règles : Karpathy (hypothèses, patch ciblé) · Ponytail (minimum complet) · preuve.',
-            'Produit / Lancement': 'Règles : état réel vérifié → Ponytail (minimum livrable) → blocages & GO → prochaine action.',
-            'Architecture': 'Règles : Karpathy (hypothèses) · Ponytail (minimum complet) · choix justifiés.',
-            'UI / UX': 'Règles : Kowalski (hiérarchie, contraste, sobre) · capture avant/après.',
-            'Audit': 'Règles : faits vérifiés vs hypothèses, lecture seule.',
-            'Handoff': 'Règles : dépôt, branche, SHA, preuves, blocages, prochaine action.',
-        }
-        rule_line = discipline_map.get(intent)
-        if rule_line:
-            rewritten += f'\n{rule_line}'
-            rules.append('Karpathy · Ponytail · Pocock')
+    is_actionable = intent != 'Général' or tokens_before >= 12 or caveman
+    should_inject_rules = bool(include_rules) or isinstance(rules_cfg, dict)
+    if should_inject_rules and not has_explicit_discipline and is_actionable:
+        parts = []
+        if cfg.get('optimum_frontier'):
+            parts.append('OF (faits≠hypothèses, 0 push/install/coût sans GO)')
+        if cfg.get('karpathy'):
+            parts.append('Karpathy (hypothèses, patch minimal)')
+        if cfg.get('pocock'):
+            parts.append('Pocock (reproduire→test→preuve)')
+        if cfg.get('ponytail'):
+            parts.append('Ponytail (minimum complet)')
+        if cfg.get('kowalski') or intent == 'UI / UX':
+            parts.append('Kowalski (UI sobre, contraste, capture)')
+        if caveman:
+            parts.append('Sortie caveman (0 blabla, faits+code)')
+        if parts:
+            rewritten += '\nRègles : ' + ' · '.join(parts) + '.'
+            rules.append(f'Règles dures ({len(parts)})')
 
     if not rules:
         rules.append('Déjà optimal')
@@ -1451,8 +1529,12 @@ def build_snapshot(repo=None):
         'today_saved_pct': day_pct,
         'rtk_saved_tokens': rtk_saved,
         'rtk_filtered_pct': float(bd.get('filtered_pct') or 0.0),
+        'rtk_global_pct': float(bd.get('global_pct') or 0.0),
+        'rtk_bypass_proxy_pct': float(bd.get('bypass_proxy_pct') or 0.0),
         'rtk_today_saved': rtk_today_saved,
         'rtk_today_pct': float(bd.get('today_pct') or 0.0),
+        'rtk_today_bypass_pct': float(bd.get('today_bypass_pct') or 0.0),
+        'rtk_bypass_alert': bool(bd.get('bypass_alert')),
         'master_prompt': mp,
         'installed_accelerators': sum(1 for a in accelerators if a['installed']),
         'total_accelerators': len(accelerators),

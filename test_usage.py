@@ -67,6 +67,8 @@ class TestUsage(unittest.TestCase):
             self.assertEqual(bd['filtered_pct'], 70.0)
             self.assertEqual(bd['bypass_proxy_commands'], 2)
             self.assertAlmostEqual(bd['bypass_proxy_pct'], 66.67, places=2)
+            self.assertIn('today_bypass_pct', bd)
+            self.assertTrue(bd['bypass_alert'])
 
     def test_codex_latest_usage_excludes_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,6 +188,10 @@ class TestUsage(unittest.TestCase):
                 self.assertTrue(st['db_exists'])
                 self.assertEqual(st['prompts_count'], 1)
                 self.assertEqual(prompt_savings_summary()['saved_tokens'], 38)
+                bloated = record_prompt_stat(20, 50, 'Correctif')
+                self.assertEqual(bloated['bloat_count'], 1)
+                self.assertEqual(bloated['net_saved_tokens'], 8)
+                self.assertLess(bloated['saved_tokens'], 38)
             finally:
                 if old_env is None:
                     os.environ.pop('USAGE_CONTROL_DATA_DIR', None)
@@ -229,7 +235,7 @@ class TestUsage(unittest.TestCase):
         self.assertIn('Anti-patterns retirés', res['applied_rules'])
         self.assertIn('Bruit retiré', res['applied_rules'])
 
-        clean = "Explique la différence entre Brier score et ECE."
+        clean = "Explique Brier vs ECE."
         res_clean = optimize_prompt(clean)
         self.assertLessEqual(res_clean['tokens_after'], res_clean['tokens_before'])
         self.assertEqual(res_clean['applied_rules'], ['Déjà optimal'])
@@ -238,9 +244,23 @@ class TestUsage(unittest.TestCase):
         res_nat = optimize_prompt(natural)
         self.assertEqual(res_nat['intent'], 'Produit / Lancement')
         self.assertLess(res_nat['compact_tokens'], res_nat['tokens_before'])
+        self.assertLessEqual(res_nat['tokens_after'], res_nat['tokens_before'])
         self.assertIn('Bruit retiré', res_nat['applied_rules'])
-        self.assertIn('Ponytail', res_nat['rewritten'])
+        self.assertNotIn('Règles :', res_nat['rewritten'])
         self.assertNotIn('je souhaiterai', res_nat['compact_only'].lower())
+
+        res_rules = optimize_prompt(natural, include_rules=True)
+        self.assertIn('Karpathy', res_rules['rewritten'])
+        self.assertIn('OF', res_rules['rewritten'])
+
+        res_cave = optimize_prompt(natural, caveman=True, include_rules=True)
+        self.assertIn('Caveman', res_cave['applied_rules'])
+        self.assertLess(res_cave['compact_tokens'], res_nat['compact_tokens'])
+        self.assertIn('Sortie caveman', res_cave['rewritten'])
+
+        multi = "Reprise du travail, Objectif :\n- Usage control\n- CLI anything\n- Control-center"
+        res_multi = optimize_prompt(multi)
+        self.assertNotEqual(res_multi['intent'], 'Handoff')
 
     def test_v42_sde_route_bridge_and_quota_failover(self):
         providers = [

@@ -118,6 +118,17 @@ struct SnapshotV4: Decodable {
 
 // MARK: - Master Prompt Engine (Anthropic Context Engineering + OpenAI Reasoning Guide + Karpathy)
 
+struct MasterPromptConfig {
+    var caveman: Bool = false
+    var optimumFrontier: Bool = true
+    var karpathy: Bool = true
+    var pocock: Bool = true
+    var ponytail: Bool = true
+    var kowalski: Bool = false
+
+    static let `default` = MasterPromptConfig()
+}
+
 struct MasterPromptAnalysis {
     let intent: String
     let tokensBefore: Int
@@ -143,14 +154,45 @@ enum MasterPromptEngine {
     }
 
     static func detectIntent(_ text: String) -> String {
-        if matchesWord(text, #"\b(handoff|passation|reprise)\b"#) { return "Handoff" }
+        let hasList = text.contains("\n-") || text.contains("\n•") || text.contains("\n1.")
+        if matchesWord(text, #"\b(handoff|passation)\b"#) { return "Handoff" }
+        if !hasList && matchesWord(text, #"\breprise\b"#) && !matchesWord(text, #"\b(bug|ui|ux|plan|cr[ée]e\w*|logiciel|commercialis\w*)\b"#) { return "Handoff" }
         if matchesWord(text, #"\b(bug|erreur|fix|corrig\w*|cass[ée]\w*|crash|plant\w*|r[ée]par\w*|marche\s+pas|fonctionn\w*\s+pas)\b"#) { return "Correctif" }
         if matchesWord(text, #"\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|[ée]cran|interface|visuel\w*|mise en page)\b"#) { return "UI / UX" }
         if matchesWord(text, #"\b(audit|s[ée]curit\w*|revue|v[ée]rifi\w*|analys\w*)\b"#) { return "Audit" }
         if matchesWord(text, #"\b(commercialis\w*|vendre|vente|lancer|lancement|march[ée]|prix|tarif|mon[ée]tis\w*|client\w*|go[- ]to[- ]market|gtm|publi\w*|app store|mvp|produit)\b"#) { return "Produit / Lancement" }
         if matchesWord(text, #"\b(plan|architect\w*|structure|roadmap|feuille de route|strat[ée]gi\w*|priorit\w*)\b"#) { return "Architecture" }
         if matchesWord(text, #"\b(cr[ée]e\w*|ajoute\w*|impl[ée]ment\w*|build|pr[ée]par\w*|install\w*|finir|finalis\w*|terminer|achev\w*|avancer|travailler sur|logiciel|application|app|site|code|refactor\w*|d[ée]ploy\w*|migr\w*)\b"#) { return "Développement" }
+        if hasList { return "Multi-chantiers" }
         return "Général"
+    }
+
+    // Caveman mode: strip weak articles/determiners/filler connectors outside code spans/paths
+    private static let cavemanPatterns: [(String, String)] = [
+        (#"(?i)\b(qui est|qui sont|c['’]est|il y a|est-ce que|ce que|cela va|ça va|that is|there is|in order to)\b\s*"#, ""),
+        (#"(?i)\b(de la|de l['’]|des|du|au|aux|le|la|les|un|une|the|a|an)\b\s+"#, ""),
+        (#"(?i)\bl['’]"#, ""),
+    ]
+
+    private static func applyCavemanLine(_ line: String) -> String {
+        // Protect backtick code spans and file paths
+        let tokens = line.components(separatedBy: "`")
+        var out: [String] = []
+        for (idx, chunk) in tokens.enumerated() {
+            if idx % 2 == 1 {
+                out.append("`\(chunk)`")
+                continue
+            }
+            var seg = chunk
+            for (pat, repl) in cavemanPatterns {
+                seg = seg.replacingOccurrences(of: pat, with: repl, options: .regularExpression)
+            }
+            out.append(seg)
+        }
+        return out.joined()
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     // Legacy 2023 anti-patterns that hurt modern reasoning models (OpenAI Reasoning Guide)
@@ -191,7 +233,7 @@ enum MasterPromptEngine {
         "PR", "LLM", "RAM", "CPU", "OK", "TVA", "AVS", "LPP", "USAM", "DMG"
     ]
 
-    static func analyzeAndRewrite(_ raw: String) -> MasterPromptAnalysis {
+    static func analyzeAndRewrite(_ raw: String, config: MasterPromptConfig = .default) -> MasterPromptAnalysis {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return MasterPromptAnalysis(
@@ -272,54 +314,52 @@ enum MasterPromptEngine {
         }
         if removedDup { rules.append("Doublons supprimés") }
 
-        let rawCompact = cleanLines.joined(separator: "\n")
-        let compactOnly = rawCompact.isEmpty ? "" : (rawCompact.prefix(1).uppercased() + rawCompact.dropFirst())
+        let processedLines = config.caveman ? cleanLines.map { applyCavemanLine($0) }.filter { !$0.isEmpty } : cleanLines
+        if config.caveman && processedLines != cleanLines {
+            rules.append("Caveman")
+        }
 
-        // 5. Adaptive Goldilocks structuring (Karpathy · Ponytail · Pocock · Kowalski — zero wrapper bloat!)
+        let rawCompact = processedLines.joined(separator: "\n")
+        let compactOnly = rawCompact.isEmpty || estTokens(rawCompact) > tokensBefore ? trimmed : rawCompact
+
+        // 5. Persistent Hard Rules (Optimum-Frontier · Karpathy · Pocock · Ponytail · Kowalski — 0 AI cost)
         let lower = compactOnly.lowercased()
-        let hasDiscipline = lower.contains("karpathy") || lower.contains("pocock") || lower.contains("ponytail")
-            || lower.contains("kowalski") || lower.contains("test") || lower.contains("vérif")
-            || lower.contains("verif") || lower.contains("preuve") || lower.contains("capture") || lower.contains("diff")
+        let hasExplicitDiscipline = lower.contains("karpathy") || lower.contains("pocock") || lower.contains("ponytail")
+            || lower.contains("kowalski") || lower.contains("optimum-frontier")
 
         var rewritten = compactOnly
-        if cleanLines.count >= 3 {
-            let head = cleanLines[0]
+        if processedLines.count >= 3 {
+            let head = processedLines[0]
             let capped = head.prefix(1).uppercased() + head.dropFirst()
-            let rest = cleanLines.dropFirst().map { $0.hasPrefix("-") ? $0 : "- \($0)" }.joined(separator: "\n")
+            let rest = processedLines.dropFirst().map { $0.hasPrefix("-") ? $0 : "- \($0)" }.joined(separator: "\n")
             rewritten = "\(capped)\n\(rest)"
             rules.append("Structure concise")
-        } else if let first = cleanLines.first, !first.isEmpty {
+        } else if let first = processedLines.first, !first.isEmpty {
             let capped = first.prefix(1).uppercased() + first.dropFirst()
-            rewritten = cleanLines.count == 2 ? "\(capped)\n\(cleanLines[1])" : capped
+            rewritten = processedLines.count == 2 ? "\(capped)\n\(processedLines[1])" : capped
         }
 
-        // Add 1-line Karpathy / Ponytail / Pocock / Kowalski discipline only when useful and missing
-        if !hasDiscipline && tokensBefore >= 12 && intent != "Général" {
-            let ruleLine: String?
-            switch intent {
-            case "Correctif":
-                ruleLine = "Règles : Pocock (reproduire → test ciblé) · Karpathy (patch minimal)."
-            case "Développement":
-                ruleLine = "Règles : Karpathy (hypothèses, patch ciblé) · Ponytail (minimum complet) · preuve."
-            case "Produit / Lancement":
-                ruleLine = "Règles : état réel vérifié → Ponytail (minimum livrable) → blocages & GO → prochaine action."
-            case "Architecture":
-                ruleLine = "Règles : Karpathy (hypothèses) · Ponytail (minimum complet) · choix justifiés."
-            case "UI / UX":
-                ruleLine = "Règles : Kowalski (hiérarchie, contraste, sobre) · capture avant/après."
-            case "Audit":
-                ruleLine = "Règles : faits vérifiés vs hypothèses, lecture seule."
-            case "Handoff":
-                ruleLine = "Règles : dépôt, branche, SHA, preuves, blocages, prochaine action."
-            default:
-                ruleLine = nil
-            }
-            if let rl = ruleLine {
-                rewritten += "\n\(rl)"
-                rules.append("Karpathy · Ponytail · Pocock")
+        // Inject persistent hard rules (compact 1-line) when actionable or Caveman active
+        let isActionable = tokensBefore >= 60 && intent != "Général"
+        if !hasExplicitDiscipline && isActionable {
+            var parts: [String] = []
+            if config.optimumFrontier { parts.append("OF (faits≠hypothèses, 0 push/install/coût sans GO)") }
+            if config.karpathy { parts.append("Karpathy (hypothèses, patch minimal)") }
+            if config.pocock { parts.append("Pocock (reproduire→test→preuve)") }
+            if config.ponytail { parts.append("Ponytail (minimum complet)") }
+            if config.kowalski || intent == "UI / UX" { parts.append("Kowalski (UI sobre, contraste, capture)") }
+            if config.caveman { parts.append("Sortie caveman (0 blabla, faits+code)") }
+
+            if !parts.isEmpty {
+                rewritten += "\nRègles : " + parts.joined(separator: " · ") + "."
+                rules.append("Règles dures (\(parts.count))")
             }
         }
 
+        if rewritten.isEmpty || estTokens(rewritten) > tokensBefore {
+            rewritten = trimmed
+            rules = ["Original conservé"]
+        }
         if rules.isEmpty { rules.append("Déjà optimal") }
 
         let tokensAfter = estTokens(rewritten)
@@ -512,6 +552,26 @@ final class UsageControlVM: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var hasAccessibility: Bool = AXIsProcessTrusted()
 
+    // Persistent Master Prompt hard rules (0 AI cost, saved in UserDefaults)
+    @Published var mpCaveman: Bool = UserDefaults.standard.bool(forKey: "uc_mp_caveman") {
+        didSet { UserDefaults.standard.set(mpCaveman, forKey: "uc_mp_caveman") }
+    }
+    @Published var mpOptimumFrontier: Bool = (UserDefaults.standard.object(forKey: "uc_mp_of") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(mpOptimumFrontier, forKey: "uc_mp_of") }
+    }
+    @Published var mpKarpathy: Bool = (UserDefaults.standard.object(forKey: "uc_mp_karpathy") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(mpKarpathy, forKey: "uc_mp_karpathy") }
+    }
+    @Published var mpPocock: Bool = (UserDefaults.standard.object(forKey: "uc_mp_pocock") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(mpPocock, forKey: "uc_mp_pocock") }
+    }
+    @Published var mpPonytail: Bool = (UserDefaults.standard.object(forKey: "uc_mp_ponytail") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(mpPonytail, forKey: "uc_mp_ponytail") }
+    }
+    @Published var mpKowalski: Bool = UserDefaults.standard.bool(forKey: "uc_mp_kowalski") {
+        didSet { UserDefaults.standard.set(mpKowalski, forKey: "uc_mp_kowalski") }
+    }
+
     var onToggleDrawer: (() -> Void)?
     var onSelectTargetApp: ((String) -> Void)?
     var onSelectProvider: ((String) -> Void)?
@@ -522,6 +582,10 @@ final class UsageControlVM: ObservableObject {
     var onRefresh: (() -> Void)?
     var onToggleSkill: ((String) -> Void)?
     var onSendToTargetApp: ((String, Bool) -> Void)?
+    var canCompactHost: Bool {
+        let host = targetAppName == "Auto (IA)" || targetAppName == "App active" ? activeHostAppName : targetAppName
+        return ["Codex", "T3 Code", "OpenBot"].contains(host)
+    }
     var onRecordPromptStat: ((Int, Int, String) -> Void)?
     var onRequestAccessibility: (() -> Void)?
 
@@ -552,7 +616,15 @@ final class UsageControlVM: ObservableObject {
     }
 
     var analysis: MasterPromptAnalysis {
-        MasterPromptEngine.analyzeAndRewrite(draftPrompt)
+        let cfg = MasterPromptConfig(
+            caveman: mpCaveman,
+            optimumFrontier: mpOptimumFrontier,
+            karpathy: mpKarpathy,
+            pocock: mpPocock,
+            ponytail: mpPonytail,
+            kowalski: mpKowalski
+        )
+        return MasterPromptEngine.analyzeAndRewrite(draftPrompt, config: cfg)
     }
 
     func formatK(_ n: Int) -> String {
@@ -752,15 +824,11 @@ struct CompactBarView: View {
                         .fixedSize()
                 }
                 .buttonStyle(.plain)
-            } else if let comp = vm.activeCompactAlert {
+            } else if vm.canCompactHost || vm.activeCompactAlert != nil {
                 Button(action: {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("/compact", forType: .string)
-                    vm.promptFeedback = "/compact copié (contexte \(Int(comp.context_pct ?? 75)) %)."
-                    vm.selectedTab = 1
-                    if !vm.drawerOpen { vm.onToggleDrawer?() }
+                    vm.onSendToTargetApp?("/compact", vm.canCompactHost)
                 }) {
-                    Text("Compacter")
+                    Text(vm.activeCompactAlert == nil ? "Compacter" : "Compacter !")
                         .font(.system(size: 10.5, weight: .semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -809,6 +877,12 @@ struct CompactBarView: View {
             .help("Voir le détail réel des tokens économisés")
 
             Spacer(minLength: 4)
+
+            if vm.canCompactHost && vm.activeLowAlert != nil {
+                Button("Compacter") { vm.onSendToTargetApp?("/compact", true) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
 
             // 3. Host Anchor App selector
             Button(action: onShowAnchorMenu) {
@@ -1003,13 +1077,46 @@ struct CockpitDrawerView: View {
         let res = vm.analysis
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Écris ton prompt brut ici")
+                Text("Prompt brut (0 coût IA)")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(t.textSecondary)
                 Spacer()
-                Text("Karpathy · Ponytail · Pocock · Kowalski")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(t.textMuted)
+                // Persistent Standard / Caveman mode toggle
+                HStack(spacing: 2) {
+                    Button(action: { vm.mpCaveman = false }) {
+                        Text("Standard")
+                            .font(.system(size: 10.5, weight: !vm.mpCaveman ? .semibold : .medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(!vm.mpCaveman ? t.chipBgStrong : Color.clear)
+                            .foregroundColor(!vm.mpCaveman ? t.textPrimary : t.textMuted)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    Button(action: { vm.mpCaveman = true }) {
+                        Text("Caveman")
+                            .font(.system(size: 10.5, weight: vm.mpCaveman ? .semibold : .medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(vm.mpCaveman ? t.emerald.opacity(0.20) : Color.clear)
+                            .foregroundColor(vm.mpCaveman ? t.emerald : t.textMuted)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(2)
+                .background(t.chipBg)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+
+            // Persistent Hard Rules Chips (saved across sessions)
+            HStack(spacing: 5) {
+                ruleChip("OF", isOn: $vm.mpOptimumFrontier)
+                ruleChip("Karpathy", isOn: $vm.mpKarpathy)
+                ruleChip("Pocock", isOn: $vm.mpPocock)
+                ruleChip("Ponytail", isOn: $vm.mpPonytail)
+                ruleChip("Kowalski", isOn: $vm.mpKowalski)
+                Spacer()
             }
 
             // Single Input Box
@@ -1120,13 +1227,7 @@ struct CockpitDrawerView: View {
                 Button(action: {
                     let out = vm.analysis
                     guard !out.rewritten.isEmpty else { return }
-                    vm.onRecordPromptStat?(out.tokensBefore, out.tokensAfter, out.intent)
                     vm.onSendToTargetApp?(out.rewritten, true)
-                    let pct = Int(round(out.savedPct))
-                    vm.promptFeedback = vm.hasAccessibility
-                        ? "Envoyé vers \(vm.targetAppName) (\(out.tokensBefore)→\(out.tokensAfter) tok, \(pct >= 0 ? "-\(pct) %" : "+\(abs(pct)) %"))."
-                        : "Copié (\(out.tokensBefore)→\(out.tokensAfter) tok) : fais ⌘V dans \(vm.targetAppName)."
-                    vm.draftPrompt = ""
                 }) {
                     HStack(spacing: 5) {
                         Text("Optimiser & Envoyer")
@@ -1143,6 +1244,7 @@ struct CockpitDrawerView: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.return, modifiers: .command)
+                .disabled(vm.isBusy || vm.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button(action: {
                     let out = vm.analysis
@@ -1193,6 +1295,23 @@ struct CockpitDrawerView: View {
                 }
             }
         }
+    }
+
+    private func ruleChip(_ label: String, isOn: Binding<Bool>) -> some View {
+        Button(action: { isOn.wrappedValue.toggle() }) {
+            Text(label)
+                .font(.system(size: 10, weight: isOn.wrappedValue ? .semibold : .medium))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(isOn.wrappedValue ? t.chipBgStrong : t.chipBg.opacity(0.6))
+                .foregroundColor(isOn.wrappedValue ? t.textPrimary : t.textMuted)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .stroke(isOn.wrappedValue ? t.border : Color.clear, lineWidth: 0.75)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: Tab 1 — Fournisseurs (Active Selection + Clear Remaining Quotas)
@@ -1606,6 +1725,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let autoAIApps = ["OpenBot", "Codex", "T3 Code", "T3", "Claude", "Cursor", "Antigravity", "Windsurf", "Terminal", "Warp", "Ghostty"]
     private var notifiedLowKeys = Set<String>()
     private var lastInputRelativeAnchor: [String: (dxCenter: CGFloat, topFromWinBottom: CGFloat)] = [:]
+    private var lastScan = Date.distantPast
+    private var lastAnchorPID: pid_t?
+    private var lastComposer: AXUIElement?
     private var positionTimer: Timer?
     private var metricsTimer: Timer?
 
@@ -2024,42 +2146,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func sendToTargetApp(text: String, autoEnter: Bool) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-
-        if vm.drawerOpen {
-            vm.drawerOpen = false
-            drawerPanel.orderOut(nil)
+        guard !vm.isBusy else { return }
+        let target = effectiveTargetKey
+        let isCompact = text == "/compact"
+        let draft = vm.draftPrompt
+        let result = vm.analysis
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        clipboard.setString(text, forType: .string)
+        let revision = clipboard.changeCount
+        let fallback = isCompact ? "/compact copié. Colle-le dans un champ vide." : "Copié. Colle le texte dans le champ de saisie."
+        vm.promptFeedback = fallback
+        guard AXIsProcessTrusted(), let app = NSWorkspace.shared.runningApplications.first(where: {
+            hostName($0) == target
+        }) else {
+            if !vm.drawerOpen { vm.selectedTab = 0; toggleDrawer() }
+            return
         }
-
-        let targetName = (vm.targetAppName == "Auto (IA)" || vm.targetAppName == "App active") ? vm.activeHostAppName : vm.targetAppName
-        if let app = NSWorkspace.shared.runningApplications.first(where: {
-            let n = ($0.localizedName ?? "").lowercased()
-            return !n.isEmpty && (n == targetName.lowercased() || n.contains(targetName.lowercased()))
-        }) {
-            app.activate()
-        }
-
-        guard AXIsProcessTrusted() else { return }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            let src = CGEventSource(stateID: .hidSystemState)
-            if let vDown = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true),
-               let vUp = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false) {
-                vDown.flags = .maskCommand
-                vUp.flags = .maskCommand
-                vDown.post(tap: .cghidEventTap)
-                vUp.post(tap: .cghidEventTap)
+        vm.isBusy = true
+        if vm.drawerOpen { toggleDrawer() }
+        let composer = lastAnchorPID == app.processIdentifier ? lastComposer : nil
+        app.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
+            guard let self else { return }
+            if let composer, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+               self.focusedComposerValue(app) == nil {
+                AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             }
-            if autoEnter {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                    if let rDown = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
-                       let rUp = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false) {
-                        rDown.post(tap: .cghidEventTap)
-                        rUp.post(tap: .cghidEventTap)
-                    }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
+            guard let self else { return }
+            guard clipboard.changeCount == revision, self.focusedComposerValue(app) == "" else {
+                self.vm.isBusy = false
+                if clipboard.changeCount != revision {
+                    self.vm.promptFeedback = "Presse-papiers modifié. Brouillon conservé."
+                } else if self.focusedComposerValue(app) != nil {
+                    self.vm.promptFeedback = "Champ occupé. Brouillon conservé et texte copié."
+                } else {
+                    self.vm.promptFeedback = "Champ non confirmé. " + fallback
+                }
+                if !self.vm.drawerOpen { self.vm.selectedTab = 0; self.toggleDrawer() }
+                return
+            }
+            self.key(9, flags: .maskCommand)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                self.vm.isBusy = false
+                guard autoEnter else { return }
+                if isCompact && target == "T3 Code" {
+                    self.vm.promptFeedback = "Vérifie la commande dans T3 Code avant validation."
+                    return
+                }
+                guard self.focusedComposerValue(app) == text else {
+                    self.vm.promptFeedback = "Vérifie le champ avant de valider. Brouillon conservé."
+                    return
+                }
+                self.key(36)
+                self.vm.promptFeedback = isCompact ? "Commande /compact transmise à " + target : "Texte transmis à " + target
+                if !isCompact && self.vm.draftPrompt == draft {
+                    self.vm.onRecordPromptStat?(result.tokensBefore, result.tokensAfter, result.intent)
+                    self.vm.draftPrompt = ""
                 }
             }
+        }
+    }
+
+    private func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+            event?.flags = flags
+            event?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func focusedComposerValue(_ app: NSRunningApplication) -> String? {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              let height = NSScreen.screens.first?.frame.height,
+              let window = mainWindowRect(pid: app.processIdentifier, primaryHeight: height) else { return nil }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        var focused: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let field = focused as! AXUIElement
+        guard axRectIfComposer(field, primaryHeight: height, winRect: window) != nil else { return nil }
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+
+    private func hostName(_ app: NSRunningApplication) -> String {
+        switch app.bundleIdentifier {
+        case "com.openai.codex": return "Codex"
+        case "com.t3tools.t3code": return "T3 Code"
+        default: return app.localizedName ?? ""
         }
     }
 
@@ -2067,7 +2245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isHiddenByUser else { return }
         vm.hasAccessibility = AXIsProcessTrusted()
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
-        let frontName = front.localizedName ?? ""
+        let frontName = hostName(front)
         let myPid = ProcessInfo.processInfo.processIdentifier
 
         let target = vm.targetAppName
@@ -2102,14 +2280,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var by: CGFloat = screen.visibleFrame.minY + 86 + oy
 
         let anchorPid: pid_t = (front.processIdentifier == myPid)
-            ? (NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "").localizedCaseInsensitiveContains(effectiveTarget) })?.processIdentifier ?? front.processIdentifier)
+            ? (NSWorkspace.shared.runningApplications.first(where: { hostName($0).localizedCaseInsensitiveContains(effectiveTarget) })?.processIdentifier ?? front.processIdentifier)
             : front.processIdentifier
 
         let winRect = mainWindowRect(pid: anchorPid, primaryHeight: primaryHeight)
 
-        if let axRect = findComposerRect(pid: anchorPid, primaryHeight: primaryHeight, winRect: winRect, allowScan: lastInputRelativeAnchor[effectiveTarget] == nil) {
+        let shouldScan = lastAnchorPID != anchorPid || Date().timeIntervalSince(lastScan) >= 2
+        if lastAnchorPID != anchorPid { lastComposer = nil }
+        if shouldScan {
+            lastScan = Date()
+            lastAnchorPID = anchorPid
+        }
+        if let axRect = findComposerRect(pid: anchorPid, primaryHeight: primaryHeight, winRect: winRect, allowScan: shouldScan) {
             bx = axRect.midX - bubbleWidth / 2.0 + ox
-            by = axRect.maxY + 2 + oy
+            by = axRect.maxY + 6 + oy
             if let wr = winRect {
                 bx = max(wr.minX + 10, min(bx, wr.maxX - bubbleWidth - 10))
                 lastInputRelativeAnchor[effectiveTarget] = (
@@ -2120,7 +2304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if let wr = winRect {
             if let cached = lastInputRelativeAnchor[effectiveTarget] {
                 bx = wr.midX + cached.dxCenter - bubbleWidth / 2.0 + ox
-                by = wr.minY + cached.topFromWinBottom + 2 + oy
+                by = wr.minY + cached.topFromWinBottom + 6 + oy
             } else {
                 bx = wr.midX - bubbleWidth / 2.0 + ox
                 by = wr.minY + 92 + oy
@@ -2224,12 +2408,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var pt = CGPoint.zero; var sz = CGSize.zero
         AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
         AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-        guard sz.width > 160, sz.height > 18, sz.height < 300 else { return nil }
+        guard sz.width > 160, sz.height >= 18, sz.height < 420 else { return nil }
         let rect = NSRect(x: pt.x, y: primaryHeight - pt.y - sz.height, width: sz.width, height: sz.height)
         // Ignore search bars or fields in the upper half of the window so the bar never jumps up.
-        if let wr = winRect, rect.midY > wr.minY + wr.height * 0.48 {
-            return nil
-        }
+        if let wr = winRect, rect.midY > wr.minY + wr.height * 0.62 { return nil }
         return rect
     }
 
@@ -2244,6 +2426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let el = focused {
             let axEl = el as! AXUIElement
             if let rect = axRectIfComposer(axEl, primaryHeight: primaryHeight, winRect: winRect) {
+                lastComposer = axEl
                 return rect
             }
             // Electron/WebView often focuses a text child inside the editable composer container
@@ -2251,6 +2434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if AXUIElementCopyAttributeValue(axEl, kAXParentAttribute as CFString, &parentObj) == .success,
                let pEl = parentObj,
                let rect = axRectIfComposer(pEl as! AXUIElement, primaryHeight: primaryHeight, winRect: winRect) {
+                lastComposer = pEl as! AXUIElement
                 return rect
             }
         }
@@ -2267,8 +2451,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let cur = stack.removeLast()
             visited += 1
             if let r = axRectIfComposer(cur, primaryHeight: primaryHeight, winRect: winRect) {
-                if best == nil || r.width > best!.width {
+                if best == nil || r.minY < best!.minY || (r.minY == best!.minY && r.width > best!.width) {
                     best = r
+                    lastComposer = cur
                 }
             }
             var kidsObj: AnyObject?

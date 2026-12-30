@@ -52,8 +52,90 @@ DEFAULT_CONFIG = {
     'pinned_provider': 'auto',
     'alert_threshold_pct': 10.0,
     'compact_threshold_pct': 75.0,
+    'show_bar_speed': True,
+    'show_bar_savings': True,
+    'show_bar_host': True,
+    'default_repo_path': '',
+    'language': 'en',
     'provider_limits': {},
 }
+
+_RESERVED_PROVIDER_IDS = {
+    'auto', 'openai', 'claude', 'opencode', 'gemini', 'cursor', 'windsurf',
+    'copilot', 'antigravity', 't3code', 'openbot', 'aider', 'openrouter',
+}
+
+_SECRET_PATTERNS = [
+    re.compile(r'\bsk-[A-Za-z0-9_-]{12,}'),
+    re.compile(r'\bBearer\s+[A-Za-z0-9._\-]{12,}', re.IGNORECASE),
+    re.compile(r'\bgh[pousr]_[A-Za-z0-9]{16,}'),
+    re.compile(r'\bxox[baprs]-[A-Za-z0-9-]{12,}'),
+    re.compile(r'\bAIza[0-9A-Za-z_\-]{20,}'),
+    re.compile(r'-----BEGIN\s+(?:[A-Z ]+\s+)?PRIVATE KEY-----'),
+]
+
+_SENSITIVE_PATH_PATTERNS = [
+    re.compile(r'(?:^|/)\.env(?:\.[^/]+)?$', re.IGNORECASE),
+    re.compile(r'(?:secret|token|credential|password|id_rsa|id_ed25519)', re.IGNORECASE),
+    re.compile(r'\.(?:pem|key|p12|pfx|jks|sqlite3?|db)$', re.IGNORECASE),
+]
+
+_SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,38}$')
+
+
+def _validate_slug(raw, label='identifiant'):
+    slug = re.sub(r'[^a-z0-9_-]+', '-', str(raw or '').strip().lower()).strip('-_')
+    if not slug or not _SLUG_RE.match(slug) or '..' in slug or '/' in slug:
+        raise ValueError(f'{label.capitalize()} invalide (lettres minuscules, chiffres, - ou _)')
+    return slug
+
+
+def _assert_no_secrets(value, label='champ'):
+    text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
+    for pat in _SECRET_PATTERNS:
+        if pat.search(text):
+            raise ValueError(f'Secret détecté dans {label} : stockage refusé (utilise Keychain ou variable d’environnement).')
+
+
+def _is_sensitive_path(rel_path):
+    p = str(rel_path or '').strip().strip('"')
+    return any(pat.search(p) for pat in _SENSITIVE_PATH_PATTERNS)
+
+
+def _alert_threshold(cfg=None):
+    c = cfg if isinstance(cfg, dict) else load_config()
+    try:
+        return max(1.0, min(50.0, float(c.get('alert_threshold_pct', 10.0))))
+    except (TypeError, ValueError):
+        return 10.0
+
+
+def _compact_threshold(cfg=None):
+    c = cfg if isinstance(cfg, dict) else load_config()
+    try:
+        return max(20.0, min(99.0, float(c.get('compact_threshold_pct', 75.0))))
+    except (TypeError, ValueError):
+        return 75.0
+
+
+def _safe_write_file(target_path, content):
+    """Write a file atomically with strict 0600 permissions."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target_path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = target_path.with_suffix(target_path.suffix + '.tmp')
+    tmp.write_text(content, encoding='utf-8')
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, target_path)
+    try:
+        os.chmod(target_path, 0o600)
+    except OSError:
+        pass
 
 
 def load_config():
@@ -66,18 +148,43 @@ def load_config():
                 cfg.update(loaded)
         except Exception:
             pass
+    cfg['alert_threshold_pct'] = _alert_threshold(cfg)
+    cfg['compact_threshold_pct'] = _compact_threshold(cfg)
+    lang = str(cfg.get('language') or 'en').strip().lower()
+    cfg['language'] = lang if lang in ('en', 'fr') else 'en'
     return cfg
 
 
 def save_config(updates):
+    if not isinstance(updates, dict):
+        raise ValueError('Configuration invalide')
+    allowed_keys = set(DEFAULT_CONFIG.keys())
+    clean = {}
+    for k, v in updates.items():
+        if k not in allowed_keys:
+            continue
+        if k == 'alert_threshold_pct':
+            clean[k] = round(max(1.0, min(50.0, float(v))), 1)
+        elif k == 'compact_threshold_pct':
+            clean[k] = round(max(20.0, min(99.0, float(v))), 1)
+        elif k in ('show_bar_speed', 'show_bar_savings', 'show_bar_host'):
+            clean[k] = bool(v)
+        elif k == 'pinned_provider':
+            clean[k] = str(v or 'auto').strip().lower()[:40]
+        elif k == 'language':
+            lv = str(v or 'en').strip().lower()
+            clean[k] = lv if lv in ('en', 'fr') else 'en'
+        elif k == 'default_repo_path':
+            rp = str(v or '').strip()[:300]
+            if rp:
+                _assert_no_secrets(rp, 'dossier projet')
+            clean[k] = rp
+        elif k == 'provider_limits' and isinstance(v, dict):
+            _assert_no_secrets(v, 'provider_limits')
+            clean[k] = v
     cfg = load_config()
-    cfg.update(updates)
-    p = config_path()
-    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
+    cfg.update(clean)
+    _safe_write_file(config_path(), json.dumps(cfg, ensure_ascii=False, indent=2) + '\n')
     return cfg
 
 
@@ -134,10 +241,48 @@ def record_prompt_stat(tokens_before, tokens_after, intent='Général'):
     return prompt_savings_summary()
 
 
-def prompt_savings_summary():
-    """Aggregate persisted Master Prompt token savings from metrics.sqlite."""
+def _perf_cache_path():
+    return data_dir() / 'perf_cache.json'
+
+
+def _load_perf_cache():
+    p = _perf_cache_path()
+    if not p.is_file():
+        return {}
     try:
-        con = _init_metrics_db()
+        data = json.loads(p.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_perf_cache(cache):
+    p = _perf_cache_path()
+    tmp = p.with_suffix('.tmp')
+    try:
+        tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding='utf-8')
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def prompt_savings_summary():
+    """Aggregate persisted Master Prompt token savings from metrics.sqlite (read-only when DB exists)."""
+    try:
+        db = metrics_db_path()
+        if db.is_file():
+            con = sqlite3.connect(str(db), timeout=2.0)
+            con.execute('PRAGMA query_only = ON')
+        else:
+            con = _init_metrics_db()
         try:
             today = datetime.date.today().isoformat()
             cnt, tot_b, tot_a, tot_s, bloat_cnt = con.execute(
@@ -153,6 +298,19 @@ def prompt_savings_summary():
             day_b = int(day_b or 0)
             day_a = int(day_a or 0)
             day_net_s = day_b - day_a
+            day_rows = con.execute(
+                """SELECT substr(ts, 1, 10) AS d, COUNT(*), COALESCE(SUM(saved_tokens),0)
+                   FROM prompt_stats
+                   WHERE substr(ts, 1, 10) >= ?
+                   GROUP BY d""",
+                ((datetime.date.today() - datetime.timedelta(days=6)).isoformat(),),
+            ).fetchall()
+            day_map = {str(r[0]): (int(r[1] or 0), int(r[2] or 0)) for r in day_rows if r[0]}
+            daily_7d = []
+            for offset in range(6, -1, -1):
+                ds = (datetime.date.today() - datetime.timedelta(days=offset)).isoformat()
+                dc, dsav = day_map.get(ds, (0, 0))
+                daily_7d.append({'date': ds, 'count': dc, 'saved_tokens': dsav})
             return {
                 'count': int(cnt or 0),
                 'total_before': tot_b,
@@ -169,7 +327,8 @@ def prompt_savings_summary():
                 'today_pct': round(100.0 * int(day_s or 0) / day_b, 1) if day_b else 0.0,
                 'today_net_saved': day_net_s,
                 'today_net_pct': round(100.0 * day_net_s / day_b, 1) if day_b else 0.0,
-                'source': 'Mesuré (Master Prompt local)',
+                'daily_7d': daily_7d,
+                'source': 'Estimé (~heuristique locale)',
             }
         finally:
             con.close()
@@ -177,7 +336,8 @@ def prompt_savings_summary():
         return {
             'count': 0, 'total_before': 0, 'total_after': 0, 'saved_tokens': 0, 'saved_pct': 0.0,
             'today_count': 0, 'today_before': 0, 'today_saved': 0, 'today_pct': 0.0,
-            'source': 'Mesuré (Master Prompt local)',
+            'daily_7d': [],
+            'source': 'Estimé (~heuristique locale)',
         }
 
 
@@ -262,52 +422,74 @@ def compare(raw, compact, expected):
 
 
 def rtk_sqlite_breakdown(db_path=None):
-    """Read-only breakdown of RTK history.db separating filtered commands from bypass/proxy."""
+    """Read-only SQL-aggregated breakdown of RTK history.db separating filtered commands from bypass/proxy."""
     target = Path(db_path).expanduser() if db_path else DEFAULT_RTK_DB
     if not target.is_file():
         return None
     con = sqlite3.connect(str(target), timeout=5.0)
     con.execute('PRAGMA query_only = ON')
     try:
-        cur = con.cursor()
-        tot_cnt = tot_in = tot_out = tot_sav = 0
-        flt_cnt = flt_in = flt_sav = 0
-        byp_cnt = byp_in = 0
         today = datetime.date.today().isoformat()
-        day_cnt = day_in = day_sav = 0
-        day_byp_cnt = day_byp_in = 0
-
-        for ts, rtk_cmd, inp, outp, sav in cur.execute(
-            'SELECT timestamp, rtk_cmd, input_tokens, output_tokens, saved_tokens FROM commands'
-        ):
-            inp = int(inp or 0)
-            outp = int(outp or 0)
-            sav = int(sav or 0)
-            cmd = rtk_cmd or ''
-            tot_cnt += 1
-            tot_in += inp
-            tot_out += outp
-            tot_sav += sav
-
-            is_bypass = cmd.startswith('rtk bypass') or cmd.startswith('rtk proxy') or cmd.startswith('rtk:passthrough')
-            if is_bypass:
-                byp_cnt += 1
-                byp_in += inp
-            else:
-                flt_cnt += 1
-                flt_in += inp
-                flt_sav += sav
-
-            if isinstance(ts, str) and ts.startswith(today):
-                day_cnt += 1
-                day_in += inp
-                day_sav += sav
-                if is_bypass:
-                    day_byp_cnt += 1
-                    day_byp_in += inp
+        today_glob = today + '*'
+        is_byp = "(COALESCE(rtk_cmd,'') GLOB 'rtk bypass*' OR COALESCE(rtk_cmd,'') GLOB 'rtk proxy*' OR COALESCE(rtk_cmd,'') GLOB 'rtk:passthrough*')"
+        row = con.execute(
+            f"""SELECT
+                COUNT(*),
+                COALESCE(SUM(COALESCE(input_tokens,0)), 0),
+                COALESCE(SUM(COALESCE(output_tokens,0)), 0),
+                COALESCE(SUM(COALESCE(saved_tokens,0)), 0),
+                COALESCE(SUM(CASE WHEN {is_byp} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN {is_byp} THEN COALESCE(input_tokens,0) ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN NOT {is_byp} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN NOT {is_byp} THEN COALESCE(input_tokens,0) ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN NOT {is_byp} THEN COALESCE(saved_tokens,0) ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(timestamp,'') GLOB ? THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(timestamp,'') GLOB ? THEN COALESCE(input_tokens,0) ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(timestamp,'') GLOB ? THEN COALESCE(saved_tokens,0) ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(timestamp,'') GLOB ? AND {is_byp} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(timestamp,'') GLOB ? AND {is_byp} THEN COALESCE(input_tokens,0) ELSE 0 END), 0)
+            FROM commands""",
+            (today_glob, today_glob, today_glob, today_glob, today_glob),
+        ).fetchone()
+        (
+            tot_cnt, tot_in, tot_out, tot_sav,
+            byp_cnt, byp_in,
+            flt_cnt, flt_in, flt_sav,
+            day_cnt, day_in, day_sav,
+            day_byp_cnt, day_byp_in,
+        ) = (int(v or 0) for v in row)
 
         bypass_pct = round(100.0 * byp_in / tot_in, 2) if tot_in else 0.0
         today_bypass_pct = round(100.0 * day_byp_in / day_in, 2) if day_in else 0.0
+        week_start = (datetime.date.today() - datetime.timedelta(days=6)).isoformat()
+        day_rows = con.execute(
+            """SELECT substr(COALESCE(timestamp,''), 1, 10) AS d,
+                      COUNT(*),
+                      COALESCE(SUM(COALESCE(input_tokens,0)), 0),
+                      COALESCE(SUM(COALESCE(saved_tokens,0)), 0)
+               FROM commands
+               WHERE substr(COALESCE(timestamp,''), 1, 10) >= ?
+               GROUP BY d""",
+            (week_start,),
+        ).fetchall()
+        day_map = {str(r[0]): (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0)) for r in day_rows if r[0]}
+        daily_7d = []
+        week_cnt = 0
+        week_in = 0
+        week_sav = 0
+        for offset in range(6, -1, -1):
+            ds = (datetime.date.today() - datetime.timedelta(days=offset)).isoformat()
+            dc, din, dsav = day_map.get(ds, (0, 0, 0))
+            week_cnt += dc
+            week_in += din
+            week_sav += dsav
+            daily_7d.append({
+                'date': ds,
+                'commands': dc,
+                'input_tokens': din,
+                'saved_tokens': dsav,
+                'saved_pct': round(100.0 * dsav / din, 1) if din else 0.0,
+            })
 
         return {
             'total_commands': tot_cnt,
@@ -331,6 +513,11 @@ def rtk_sqlite_breakdown(db_path=None):
             'today_bypass_input': day_byp_in,
             'today_bypass_pct': today_bypass_pct,
             'bypass_alert': (today_bypass_pct > 20.0) if day_in else (bypass_pct > 20.0),
+            'week_commands': week_cnt,
+            'week_input': week_in,
+            'week_saved': week_sav,
+            'week_pct': round(100.0 * week_sav / week_in, 1) if week_in else 0.0,
+            'daily_7d': daily_7d,
         }
     finally:
         con.close()
@@ -402,8 +589,8 @@ def _find_opencode_bin():
 _GPU_NAME_CACHE = {'name': None, 'ts': 0.0}
 
 
-def gpu_metrics():
-    """Cross-platform, root-free GPU utilization & memory probe (honest N/D when unavailable)."""
+def gpu_metrics(cache=None):
+    """Cross-platform, root-free GPU utilization & memory probe (disk-cached model name, honest N/D)."""
     now = time.time()
     result = {
         'available': False,
@@ -455,9 +642,14 @@ def gpu_metrics():
                     if 0 < bval < (1 << 46):
                         vram_used_mb = round(bval / (1024 * 1024))
                         break
-            # Cache GPU model name for 1 hour (system_profiler is slow on Intel Macs)
+            # Persist GPU model name across subprocess runs for 24h (system_profiler is ~1.1s on Intel Macs)
+            cached_gpu = cache.get('gpu_name') if isinstance(cache, dict) else None
             gpu_name = _GPU_NAME_CACHE['name']
-            if not gpu_name or (now - _GPU_NAME_CACHE['ts']) > 3600:
+            if not gpu_name and isinstance(cached_gpu, dict) and (now - float(cached_gpu.get('ts') or 0)) < 86400:
+                gpu_name = cached_gpu.get('name')
+                _GPU_NAME_CACHE['name'] = gpu_name
+                _GPU_NAME_CACHE['ts'] = float(cached_gpu.get('ts') or now)
+            if not gpu_name or (now - _GPU_NAME_CACHE['ts']) > 86400:
                 m_mod = re.search(r'"model"\s*=\s*"([^"]+)"', raw)
                 if m_mod:
                     gpu_name = m_mod.group(1).strip()
@@ -475,6 +667,8 @@ def gpu_metrics():
                 if gpu_name:
                     _GPU_NAME_CACHE['name'] = gpu_name
                     _GPU_NAME_CACHE['ts'] = now
+                    if isinstance(cache, dict):
+                        cache['gpu_name'] = {'name': gpu_name, 'ts': now}
             if util is not None or vram_total_mb is not None:
                 result.update({
                     'available': True,
@@ -512,6 +706,114 @@ def gpu_metrics():
     return result
 
 
+def system_activity(providers=None, cache=None):
+    """Lightweight cross-platform CPU load, RAM pressure & AI session activity probe (0 LLM, <15 ms)."""
+    now = time.time()
+    cpu_count = os.cpu_count() or 1
+    load_1m = None
+    load_pct = None
+    try:
+        l1, _, _ = os.getloadavg()
+        load_1m = round(float(l1), 2)
+        load_pct = round(min(100.0, (l1 / max(1, cpu_count)) * 100.0), 1)
+    except (AttributeError, OSError):
+        pass
+
+    ram_total_gb = None
+    ram_used_gb = None
+    ram_used_pct = None
+    if sys.platform == 'darwin':
+        try:
+            cached_mem = cache.get('ram_total_bytes') if isinstance(cache, dict) else None
+            total_bytes = int(cached_mem) if isinstance(cached_mem, (int, float)) and cached_mem > 0 else None
+            if not total_bytes:
+                raw_mem = subprocess.run(
+                    ['sysctl', '-n', 'hw.memsize'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2,
+                ).stdout.strip()
+                if raw_mem.isdigit():
+                    total_bytes = int(raw_mem)
+                    if isinstance(cache, dict):
+                        cache['ram_total_bytes'] = total_bytes
+            vm_out = subprocess.run(
+                ['vm_stat'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2,
+            ).stdout
+            m_ps = re.search(r'page size of (\d+) bytes', vm_out)
+            page_size = int(m_ps.group(1)) if m_ps else 4096
+            pages = {}
+            for key, label in (
+                ('active', 'Pages active'),
+                ('wired', 'Pages wired down'),
+                ('compressed', 'Pages occupied by compressor'),
+            ):
+                m = re.search(rf'{re.escape(label)}:\s+(\d+)', vm_out)
+                if m:
+                    pages[key] = int(m.group(1))
+            if total_bytes and pages:
+                used_bytes = (pages.get('active', 0) + pages.get('wired', 0) + pages.get('compressed', 0)) * page_size
+                ram_total_gb = round(total_bytes / (1024 ** 3), 1)
+                ram_used_gb = round(min(total_bytes, used_bytes) / (1024 ** 3), 1)
+                ram_used_pct = round(min(100.0, 100.0 * used_bytes / total_bytes), 1)
+        except Exception:
+            pass
+    elif sys.platform.startswith('linux'):
+        try:
+            meminfo = Path('/proc/meminfo').read_text(encoding='utf-8', errors='ignore')
+            m_tot = re.search(r'MemTotal:\s+(\d+)', meminfo)
+            m_avail = re.search(r'MemAvailable:\s+(\d+)', meminfo)
+            if m_tot and m_avail:
+                tot_kb = int(m_tot.group(1))
+                avail_kb = int(m_avail.group(1))
+                if tot_kb > 0:
+                    used_kb = max(0, tot_kb - avail_kb)
+                    ram_total_gb = round(tot_kb / (1024 ** 2), 1)
+                    ram_used_gb = round(used_kb / (1024 ** 2), 1)
+                    ram_used_pct = round(min(100.0, 100.0 * used_kb / tot_kb), 1)
+        except Exception:
+            pass
+
+    provs = providers or []
+    active_sessions_5h = 0
+    live_15m = 0
+    active_5h = 0
+    most_recent_id = None
+    most_recent_name = None
+    most_recent_ts = 0.0
+    for p in provs:
+        ts = float(p.get('last_activity_ts') or 0.0)
+        if ts > 0:
+            age = max(0.0, now - ts)
+            if p.get('status') == 'active':
+                if age <= 900:
+                    live_15m += 1
+                if age <= 18000:
+                    active_5h += 1
+                if ts > most_recent_ts:
+                    most_recent_ts = ts
+                    most_recent_id = p.get('id')
+                    most_recent_name = p.get('name')
+        for w in p.get('windows') or []:
+            if w.get('label') == '5h' and isinstance(w.get('sessions'), int):
+                active_sessions_5h += w['sessions']
+
+    return {
+        'cpu_count': cpu_count,
+        'load_1m': load_1m,
+        'load_pct': load_pct,
+        'ram_used_gb': ram_used_gb,
+        'ram_total_gb': ram_total_gb,
+        'ram_used_pct': ram_used_pct,
+        'active_sessions_5h': active_sessions_5h,
+        'live_providers_15m': live_15m,
+        'active_providers_5h': active_5h,
+        'most_recent_provider_id': most_recent_id,
+        'most_recent_provider_name': most_recent_name,
+        'most_recent_age_s': int(max(0.0, now - most_recent_ts)) if most_recent_ts > 0 else None,
+        'heavy_load': bool((load_pct is not None and load_pct >= 80.0) or (ram_used_pct is not None and ram_used_pct >= 88.0)),
+    }
+
+
 def _fmt_reset(ts):
     if not ts:
         return None
@@ -530,8 +832,12 @@ def _fmt_reset(ts):
         return None
 
 
-def _with_usage_metrics(entry, provider, alert_threshold=10.0, compact_threshold=75.0):
+def _with_usage_metrics(entry, provider, alert_threshold=None, compact_threshold=None):
     """Attach normalized context_pct, remaining_pct, needs_compact and low-quota alert."""
+    if alert_threshold is None:
+        alert_threshold = _alert_threshold()
+    if compact_threshold is None:
+        compact_threshold = _compact_threshold()
     total = int(entry.get('input_tokens') or 0)
     win = int(entry.get('context_window') or 200000)
     if win <= 0:
@@ -550,23 +856,115 @@ def _with_usage_metrics(entry, provider, alert_threshold=10.0, compact_threshold
     return entry
 
 
-def codex_latest_usage(sessions_root=None):
-    """Return only model, token metadata and 5h/7d rate_limits from the newest usable Codex session."""
+def _build_codex_quota_windows(rate_limits, alert_thr, now_ts=None):
+    """Build normalized 5h/7d quota windows and auto-reset expired windows when resets_at <= now."""
+    if not isinstance(rate_limits, dict):
+        return []
+    now_i = int(now_ts if now_ts is not None else datetime.datetime.now(datetime.timezone.utc).timestamp())
+    windows = []
+    for key, default_label in (('primary', '5h'), ('secondary', '7j')):
+        w = rate_limits.get(key)
+        if not (isinstance(w, dict) and isinstance(w.get('used_percent'), (int, float))):
+            continue
+        raw_used = round(float(w['used_percent']), 1)
+        mins = int(w.get('window_minutes') or 0)
+        lbl = '5h' if mins == 300 else ('7j' if mins == 10080 else default_label)
+        resets_at = w.get('resets_at')
+        resets_at_i = int(resets_at) if isinstance(resets_at, (int, float)) and resets_at > 0 else None
+        expired = bool(resets_at_i and resets_at_i <= now_i)
+        if expired:
+            used = 0.0
+            rem = 100.0
+            reset_in = 'Reset'
+            source = 'Reset (window passed)'
+        else:
+            used = max(0.0, min(100.0, raw_used))
+            rem = round(max(0.0, 100.0 - used), 1)
+            reset_in = _fmt_reset(resets_at_i)
+            source = 'Quota serveur'
+        win_obj = {
+            'label': lbl,
+            'used_pct': used,
+            'remaining_pct': rem,
+            'reset_in': reset_in,
+            'is_quota': True,
+            'source': source,
+            'low_alert': rem <= alert_thr,
+            'reset_expired': expired,
+        }
+        if resets_at_i:
+            win_obj['resets_at'] = resets_at_i
+        windows.append(win_obj)
+    return windows
+
+
+def _refresh_expired_quota_windows(provider, alert_thr, now_ts):
+    """Ensure cached provider quota windows automatically reset once resets_at passes."""
+    now_i = int(now_ts)
+    for w in provider.get('windows') or []:
+        if not w.get('is_quota'):
+            continue
+        ra = w.get('resets_at')
+        if isinstance(ra, (int, float)) and ra > 0 and int(ra) <= now_i:
+            w['used_pct'] = 0.0
+            w['remaining_pct'] = 100.0
+            w['reset_in'] = 'Reset'
+            w['source'] = 'Reset (window passed)'
+            w['low_alert'] = False
+            w['reset_expired'] = True
+        elif isinstance(w.get('remaining_pct'), (int, float)):
+            w['low_alert'] = float(w['remaining_pct']) <= alert_thr
+    q_rems = [float(w['remaining_pct']) for w in (provider.get('windows') or []) if w.get('is_quota') and isinstance(w.get('remaining_pct'), (int, float))]
+    if q_rems:
+        provider['min_remaining_pct'] = round(min(q_rems), 1)
+
+
+def codex_latest_usage(sessions_root=None, cache=None):
+    """Return model/token metadata and newest 5h/7d rate_limits by TRUE event timestamp (auto-resetting expired windows)."""
     root = Path(sessions_root).expanduser() if sessions_root else Path.home() / '.codex/sessions'
     if not root.is_dir():
         raise FileNotFoundError('Dossier local des sessions Codex introuvable')
-    candidates = sorted(root.rglob('rollout-*.jsonl'), key=lambda path: path.stat().st_mtime, reverse=True)
+    candidates = sorted(root.rglob('rollout-*.jsonl'), key=lambda path: path.stat().st_mtime, reverse=True)[:15]
+    if not candidates:
+        raise ValueError('Aucun relevé local récent avec modèle et fenêtre de contexte n’a été trouvé')
+    use_cache = sessions_root is None and isinstance(cache, dict)
+    sig = '|'.join(f'{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}' for p in candidates)
+    alert_thr = _alert_threshold()
+    now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    cached_codex = cache.get('codex_latest') if use_cache else None
+    if use_cache and isinstance(cached_codex, dict) and cached_codex.get('sig') == sig and isinstance(cached_codex.get('data'), dict):
+        data = dict(cached_codex['data'])
+        raw_rl = cached_codex.get('raw_rl')
+        if isinstance(raw_rl, dict):
+            data['quota_windows'] = _build_codex_quota_windows(raw_rl, alert_thr, now_ts=now_ts)
+        return data
+
+    best_latest = None
+    best_latest_ts = -1.0
+    best_speed_samples = []
+    best_last_tps = None
+    best_rl = None
+    best_rl_ts = -1.0
+
     for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        mtime = st.st_mtime
         model = None
-        latest = None
-        latest_rl = None
+        file_latest = None
+        file_latest_ts = -1.0
+        file_rl = None
+        file_rl_ts = -1.0
         prev_ts = None
         speed_samples = []
         last_tok_per_sec = None
-        mtime = path.stat().st_mtime
         try:
-            with path.open(encoding='utf-8') as stream:
+            with path.open(encoding='utf-8', errors='ignore') as stream:
                 for line in stream:
+                    if 'turn_context' not in line and 'token_count' not in line and 'task_started' not in line:
+                        continue
                     try:
                         event = json.loads(line)
                     except (ValueError, TypeError):
@@ -580,8 +978,12 @@ def codex_latest_usage(sessions_root=None):
                         continue
                     if event.get('type') != 'event_msg' or payload.get('type') != 'token_count':
                         continue
-                    if isinstance(payload.get('rate_limits'), dict):
-                        latest_rl = payload['rate_limits']
+                    rl = payload.get('rate_limits')
+                    if isinstance(rl, dict):
+                        ts_cmp = ev_ts if ev_ts else mtime
+                        if ts_cmp >= file_rl_ts:
+                            file_rl = rl
+                            file_rl_ts = ts_cmp
                     info = payload.get('info') or {}
                     usage = info.get('last_token_usage') or {}
                     input_tokens = usage.get('input_tokens')
@@ -597,62 +999,68 @@ def codex_latest_usage(sessions_root=None):
                         prev_ts = ev_ts
                     context_window = info.get('model_context_window')
                     if model and isinstance(input_tokens, int) and isinstance(context_window, int) and context_window > 0:
-                        latest = {
-                            'schema_version': 'usage-control.codex.v1',
-                            'host': 'Codex',
-                            'source': 'Codex local session usage journal',
-                            'observed_at': event.get('timestamp'),
-                            'last_activity_ts': mtime,
-                            'model': model,
-                            'input_tokens': input_tokens,
-                            'cached_input_tokens': usage.get('cached_input_tokens'),
-                            'output_tokens': out_tokens,
-                            'context_window': context_window,
-                        }
+                        ts_cmp = ev_ts if ev_ts else mtime
+                        if ts_cmp >= file_latest_ts:
+                            file_latest_ts = ts_cmp
+                            file_latest = {
+                                'schema_version': 'usage-control.codex.v1',
+                                'host': 'Codex',
+                                'source': 'Codex local session usage journal',
+                                'observed_at': event.get('timestamp'),
+                                'last_activity_ts': max(mtime, ts_cmp),
+                                'model': model,
+                                'input_tokens': input_tokens,
+                                'cached_input_tokens': usage.get('cached_input_tokens'),
+                                'output_tokens': out_tokens,
+                                'context_window': context_window,
+                            }
         except (OSError, UnicodeError):
             continue
-        if latest:
-            if speed_samples:
-                recent = speed_samples[-10:]
-                latest['tok_per_sec'] = last_tok_per_sec
-                latest['avg_tok_per_sec'] = round(sum(recent) / len(recent), 1)
-                latest['speed_source'] = f'Mesuré ({len(recent)} tours)'
-            if latest_rl:
-                latest['plan_type'] = latest_rl.get('plan_type') or 'plus'
-                windows = []
-                for key, default_label in (('primary', '5h'), ('secondary', '7j')):
-                    w = latest_rl.get(key)
-                    if isinstance(w, dict) and isinstance(w.get('used_percent'), (int, float)):
-                        used = round(float(w['used_percent']), 1)
-                        rem = round(max(0.0, 100.0 - used), 1)
-                        mins = int(w.get('window_minutes') or 0)
-                        lbl = '5h' if mins == 300 else ('7j' if mins == 10080 else default_label)
-                        windows.append({
-                            'label': lbl,
-                            'used_pct': used,
-                            'remaining_pct': rem,
-                            'reset_in': _fmt_reset(w.get('resets_at')),
-                            'is_quota': True,
-                            'source': 'Quota serveur',
-                            'low_alert': rem <= 10.0,
-                        })
-                latest['quota_windows'] = windows
-            return _with_usage_metrics(latest, 'OpenAI')
+
+        if file_latest and file_latest_ts > best_latest_ts:
+            best_latest = file_latest
+            best_latest_ts = file_latest_ts
+            best_speed_samples = speed_samples
+            best_last_tps = last_tok_per_sec
+        if file_rl and file_rl_ts > best_rl_ts:
+            best_rl = file_rl
+            best_rl_ts = file_rl_ts
+
+    if best_latest:
+        if best_speed_samples:
+            recent = best_speed_samples[-10:]
+            best_latest['tok_per_sec'] = best_last_tps
+            best_latest['avg_tok_per_sec'] = round(sum(recent) / len(recent), 1)
+            best_latest['speed_source'] = f'Mesuré ({len(recent)} tours)'
+        if best_rl:
+            best_latest['plan_type'] = best_rl.get('plan_type') or 'plus'
+            best_latest['quota_windows'] = _build_codex_quota_windows(best_rl, alert_thr, now_ts=now_ts)
+            best_latest['quota_observed_at'] = datetime.datetime.fromtimestamp(best_rl_ts, tz=datetime.timezone.utc).isoformat() if best_rl_ts > 0 else best_latest.get('observed_at')
+        out = _with_usage_metrics(best_latest, 'OpenAI', alert_threshold=alert_thr)
+        if use_cache:
+            cache['codex_latest'] = {'sig': sig, 'data': out, 'raw_rl': best_rl}
+        return out
     raise ValueError('Aucun relevé local récent avec modèle et fenêtre de contexte n’a été trouvé')
 
 
-def claude_latest_usage(projects_root=None):
+def claude_latest_usage(projects_root=None, cache=None):
     """Return only model and token metadata from the newest usable Claude Code session."""
     root = Path(projects_root).expanduser() if projects_root else Path.home() / '.claude/projects'
     if not root.is_dir():
         return None
     candidates = sorted(root.rglob('*.jsonl'), key=lambda path: path.stat().st_mtime, reverse=True)[:40]
+    use_cache = projects_root is None and isinstance(cache, dict)
+    cached_claude = cache.get('claude_latest') if use_cache else None
     for path in candidates:
+        st = path.stat()
+        mtime = st.st_mtime
+        sig = f'{path}:{st.st_mtime_ns}:{st.st_size}'
+        if use_cache and isinstance(cached_claude, dict) and cached_claude.get('sig') == sig and isinstance(cached_claude.get('data'), dict):
+            return dict(cached_claude['data'])
         latest = None
         prev_ts = None
         speed_samples = []
         last_tok_per_sec = None
-        mtime = path.stat().st_mtime
         try:
             with path.open(encoding='utf-8', errors='ignore') as stream:
                 for line in stream:
@@ -712,7 +1120,10 @@ def claude_latest_usage(projects_root=None):
                 latest['tok_per_sec'] = last_tok_per_sec
                 latest['avg_tok_per_sec'] = round(sum(recent) / len(recent), 1)
                 latest['speed_source'] = f'Mesuré ({len(recent)} tours)'
-            return _with_usage_metrics(latest, 'Anthropic · Claude')
+            out = _with_usage_metrics(latest, 'Anthropic · Claude')
+            if use_cache:
+                cache['claude_latest'] = {'sig': sig, 'data': out}
+            return out
     return None
 
 
@@ -871,6 +1282,8 @@ def gemini_local_usage(gemini_root=None):
             if mt > last_ts:
                 last_ts = mt
             if count_sessions:
+                if p.is_file() and p.name.endswith(('.db-wal', '.db-shm', '.db-journal', '-wal', '-shm', '-journal')):
+                    continue
                 age_h = (now - mt) / 3600.0
                 if age_h <= 5:
                     counts['5h'] += 1
@@ -1042,24 +1455,34 @@ def detect_extra_providers(home=None):
     return detected
 
 
-def load_custom_provider_extensions(extensions_dir=None):
+def load_custom_provider_extensions(extensions_dir=None, alert_threshold=None):
     """Load declarative JSON provider extensions from <data_dir>/providers.d/*.json (no code execution)."""
     ext_dir = Path(extensions_dir) if extensions_dir else (data_dir() / 'providers.d')
     if not ext_dir.is_dir():
         return []
+    thr = _alert_threshold() if alert_threshold is None else float(alert_threshold)
+    ext_real = ext_dir.resolve()
     custom = []
     for fp in sorted(ext_dir.glob('*.json')):
         try:
-            raw = json.loads(fp.read_text(encoding='utf-8'))
+            if fp.is_symlink():
+                continue
+            resolved = fp.resolve()
+            if not resolved.is_relative_to(ext_real):
+                continue
+            raw = json.loads(resolved.read_text(encoding='utf-8'))
             if not isinstance(raw, dict):
                 continue
-            pid = str(raw.get('id') or fp.stem).strip()[:40]
+            pid = _validate_slug(raw.get('id') or fp.stem, 'fournisseur')
+            if pid in _RESERVED_PROVIDER_IDS:
+                continue
+            _assert_no_secrets(raw, f'provider {pid}')
             name = str(raw.get('name') or pid).strip()[:60]
             rem = raw.get('remaining_pct')
             rem_f = max(0.0, min(100.0, float(rem))) if isinstance(rem, (int, float)) else None
-            win_label = str(raw.get('window_label') or '5h')[:16]
-            reset_in = str(raw.get('reset_in') or '')[:32]
-            low = (rem_f is not None and rem_f < 10.0)
+            win_label = str(raw.get('window_label') or '5h').strip()[:16]
+            reset_in = str(raw.get('reset_in') or '').strip()[:32]
+            low = (rem_f is not None and rem_f <= thr)
             windows = [{
                 'label': win_label,
                 'used_pct': round(100.0 - rem_f, 1) if rem_f is not None else None,
@@ -1072,10 +1495,11 @@ def load_custom_provider_extensions(extensions_dir=None):
             custom.append({
                 'id': pid,
                 'name': name,
-                'plan': str(raw.get('plan') or 'Extension locale')[:40],
-                'model': str(raw.get('model') or '—')[:40],
+                'plan': str(raw.get('plan') or 'Extension locale').strip()[:40],
+                'model': str(raw.get('model') or '—').strip()[:40],
                 'status': 'active',
-                'last_activity_ts': float(fp.stat().st_mtime),
+                'is_custom': True,
+                'last_activity_ts': float(resolved.stat().st_mtime),
                 'windows': windows,
                 'context_used': None,
                 'context_window': None,
@@ -1083,11 +1507,71 @@ def load_custom_provider_extensions(extensions_dir=None):
                 'needs_compact': False,
                 'low_remaining_alert': low,
                 'min_remaining_pct': round(rem_f, 1) if rem_f is not None else None,
-                'quota_source': str(raw.get('quota_source') or 'Extension locale (providers.d)')[:60],
+                'quota_source': str(raw.get('quota_source') or 'Extension locale (providers.d)').strip()[:60],
             })
         except Exception:
             continue
     return custom
+
+
+def save_custom_provider(payload, extensions_dir=None):
+    """Safely create/update a declarative custom provider JSON (0600, no code exec, no secrets)."""
+    if not isinstance(payload, dict):
+        raise ValueError('Données fournisseur invalides')
+    _assert_no_secrets(payload, 'fournisseur personnalisé')
+    pid = _validate_slug(payload.get('id') or payload.get('name'), 'identifiant fournisseur')
+    if pid in _RESERVED_PROVIDER_IDS:
+        raise ValueError(f'Identifiant réservé : {pid}')
+    name = str(payload.get('name') or pid).strip()[:60]
+    if not name:
+        raise ValueError('Nom de fournisseur requis')
+    rem_raw = payload.get('remaining_pct')
+    rem_val = None
+    if rem_raw not in (None, ''):
+        rem_val = round(max(0.0, min(100.0, float(rem_raw))), 1)
+    # Whitelist schema strictly — zero command, script, env, url_exec or secret fields
+    clean = {
+        'id': pid,
+        'name': name,
+        'plan': str(payload.get('plan') or 'Fournisseur perso').strip()[:40],
+        'model': str(payload.get('model') or '—').strip()[:40],
+        'window_label': str(payload.get('window_label') or '5h').strip()[:16],
+        'reset_in': str(payload.get('reset_in') or '').strip()[:32],
+        'quota_source': 'Manuel (providers.d)',
+    }
+    if rem_val is not None:
+        clean['remaining_pct'] = rem_val
+
+    ext_dir = Path(extensions_dir) if extensions_dir else (data_dir() / 'providers.d')
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    ext_real = ext_dir.resolve()
+    target = ext_dir / f'{pid}.json'
+    if target.is_symlink():
+        raise ValueError('Symlink refusé')
+    resolved = target.resolve()
+    if not resolved.is_relative_to(ext_real):
+        raise ValueError('Chemin hors du dossier providers.d')
+    _safe_write_file(resolved, json.dumps(clean, ensure_ascii=False, indent=2) + '\n')
+    return clean
+
+
+def delete_custom_provider(pid, extensions_dir=None):
+    """Safely delete a user-created provider extension inside providers.d."""
+    slug = _validate_slug(pid, 'identifiant fournisseur')
+    if slug in _RESERVED_PROVIDER_IDS:
+        raise ValueError(f'Fournisseur intégré protégé : {slug}')
+    ext_dir = Path(extensions_dir) if extensions_dir else (data_dir() / 'providers.d')
+    if not ext_dir.is_dir():
+        raise FileNotFoundError(f'Fournisseur introuvable : {slug}')
+    target = ext_dir / f'{slug}.json'
+    if target.is_symlink():
+        raise ValueError('Symlink refusé')
+    if not target.is_file():
+        raise FileNotFoundError(f'Fournisseur introuvable : {slug}')
+    if not target.resolve().is_relative_to(ext_dir.resolve()):
+        raise ValueError('Chemin hors du dossier providers.d')
+    target.unlink()
+    return {'deleted': slug}
 
 
 # --- Master Prompt Engine (Python cross-platform mirror of Swift MasterPromptEngine) ---
@@ -1168,8 +1652,16 @@ def detect_prompt_intent(text):
         return 'Correctif'
     if re.search(r'\b(ui|ux|design|bouton|unslop|lisib\w*|contraste|logo|ic[ôo]ne|[ée]cran|interface|visuel\w*|mise en page)\b', l):
         return 'UI / UX'
+    if re.search(r'\b(tva|avs|lpp|usam|co\s*art\.?\s*957|bilan|compte de r[ée]sultat|journal|factur\w*|salaires?|imp[ôo]t\w*|comptabilit\w*|amortissement\w*)\b', l):
+        return 'Comptabilité'
+    if re.search(r'\b(test\w*|qa|recette|unitaire\w*|pytest|vitest|unittest)\b', l):
+        return 'Test / QA'
     if re.search(r'\b(audit|s[ée]curit\w*|revue|v[ée]rifi\w*|analys\w*)\b', l):
         return 'Audit'
+    if re.search(r'\b(recherch\w*|veille|source\w*|compar\w*|benchmark|trouve\w*|alternative\w*)\b', l):
+        return 'Recherche'
+    if re.search(r'\b(email|e-mail|mail|courriel|message|r[ée]dig\w*|r[ée]ponse|lettre|post|newsletter)\b', l):
+        return 'Rédaction'
     if re.search(r'\b(commercialis\w*|vendre|vente|lancer|lancement|march[ée]|prix|tarif|mon[ée]tis\w*|client\w*|go[- ]to[- ]market|gtm|publi\w*|app store|mvp|produit)\b', l):
         return 'Produit / Lancement'
     if re.search(r'\b(plan|architect\w*|structure|roadmap|feuille de route|strat[ée]gi\w*|priorit\w*)\b', l):
@@ -1179,6 +1671,113 @@ def detect_prompt_intent(text):
     if has_list:
         return 'Multi-chantiers'
     return 'Général'
+
+
+def _protect_code_spans(text):
+    """Replace fenced code blocks and inline backtick spans with placeholders so rewrites never alter code."""
+    saved = []
+
+    def _stash(m):
+        idx = len(saved)
+        saved.append(m.group(0))
+        return f'\x00CODE{idx}\x00'
+
+    protected = re.sub(r'```[\s\S]*?```|`[^`\n]+`', _stash, text)
+    return protected, saved
+
+
+def _restore_code_spans(text, saved):
+    out = text
+    for idx, chunk in enumerate(saved):
+        out = out.replace(f'\x00CODE{idx}\x00', chunk)
+    return out
+
+
+def _normalize_punctuation(text):
+    """Clean orphan punctuation and spacing left after removing fillers while preserving line breaks."""
+    out_lines = []
+    for raw_line in text.splitlines():
+        line = re.sub(r'[ \t]{2,}', ' ', raw_line)
+        line = re.sub(r'\s+([,.;:!?])', r'\1', line)
+        line = re.sub(r',\s*,+', ',', line)
+        line = re.sub(r'([:;.])\s*,', r'\1', line)
+        line = re.sub(r'^[,;:\s]+', '', line)
+        line = re.sub(r'[,;\s]+$', '', line)
+        if line:
+            out_lines.append(line)
+    return '\n'.join(out_lines)
+
+
+def assess_prompt_quality(raw, intent='Général'):
+    """Score prompt clarity across 4 durable criteria (0 LLM): goal, context, constraint, proof."""
+    text = (raw or '').strip()
+    if not text:
+        return {'score': 0, 'max_score': 4, 'missing': [], 'hint': ''}
+    low = text.lower()
+    has_goal = bool(re.search(
+        r'\b(fix|corrig\w*|cr[ée]e\w*|ajout\w*|modifi\w*|refactor\w*|audit\w*|v[ée]rifi\w*|analys\w*|expliqu\w*|compar\w*|pr[ée]par\w*|compact\w*|r[ée]dig\w*|test\w*|build|migr\w*|optimis\w*|am[ée]lior\w*|list\w*|synth[ée]tis\w*|calcul\w*|d[ée]ploy\w*|supprim\w*)\b',
+        low,
+    )) or len(text.split()) >= 6
+    has_context = bool(re.search(
+        r'(/[\w./-]+|`[^`]+`|\b[\w-]+\.(?:py|swift|ts|tsx|js|jsx|json|md|sql|css|html|yml|yaml|toml|sh)\b|https?://|'
+        r'\b(usage[- ]control|openbot|codex|claude|gemini|opencode|t3|cursor|vscode|github|docker|postgres|react|next|python|swift|rust)\b)',
+        low,
+    ))
+    has_constraint = bool(re.search(
+        r'\b(sans|ne pas|z[ée]ro|minimal\w*|max\s*\d+|court\w*|concis\w*|pr[ée]serv\w*|lecture seule|uniquement|seulement|compatible|en fran[çc]ais|en anglais|pas de|limité|borné|budget|co[ûu]t|push|commit|karpathy|ponytail|pocock|kowalski)\b',
+        low,
+    ))
+    has_proof = bool(re.search(
+        r'\b(test\w*|preuve\w*|capture\w*|v[ée]rifi\w*|valide\w*|pass|fail|diff|tableau|liste|json|markdown|bilan|avant/apr[èe]s|résultat|mesur\w*|fichier:ligne|verdict|crit[èe]re\w*|format)\b',
+        low,
+    ))
+    checks = {
+        'goal': has_goal,
+        'context': has_context,
+        'constraint': has_constraint,
+        'proof': has_proof,
+    }
+    missing = []
+    if not has_goal:
+        missing.append('action')
+    if not has_context:
+        missing.append('cible')
+    if not has_constraint:
+        missing.append('contrainte')
+    if not has_proof:
+        missing.append('preuve')
+    if intent == 'Handoff' and 'cible' in missing:
+        missing = [m for m in missing if m != 'cible'] + ['branche/SHA']
+    score = sum(1 for v in checks.values() if v)
+    hint = 'Ajoute : ' + ', '.join(missing[:2]) if missing else 'Complet'
+    return {
+        'score': score,
+        'max_score': 4,
+        'checks': checks,
+        'missing': missing,
+        'hint': hint,
+    }
+
+
+def build_handoff_prompt(provider=None, window=None, remaining_pct=None, model=None, switch_to=None):
+    """Build a concise, reusable handoff prompt for switching providers or ending a session."""
+    parts = []
+    if provider:
+        meta = provider
+        if model:
+            meta += f' ({model})'
+        if window and remaining_pct is not None:
+            meta += f' · {window}: {remaining_pct:.0f}% restant'
+        parts.append(meta)
+    head = f"Prépare un handoff concis ({' | '.join(parts)})" if parts else 'Prépare un handoff concis'
+    if switch_to:
+        head += f' avant bascule vers {switch_to}'
+    return (
+        f'{head} :\n'
+        '1. Objectif en cours, dépôt, branche et dernier SHA/état vérifié\n'
+        '2. Fichiers modifiés, preuves réellement exécutées et ce qui n’est pas vérifié\n'
+        '3. Décisions, blocages/risques et prochaine action exacte prête à reprendre'
+    )
 
 
 def compact_text(raw, max_lines=14):
@@ -1274,21 +1873,135 @@ def compact_text(raw, max_lines=14):
     }
 
 
-def _structured_brief(compact_only, intent, rules_cfg=None):
-    """Build a crisp, immediately usable structured brief (replaces retired prompt-master)."""
+def safe_git_context(repo_dir=None, max_files=8):
+    """Read-only whitelist Git metadata (repo name, branch, short SHA, bounded non-sensitive status). 0 secrets, 0 network."""
+    target = Path(repo_dir).expanduser() if repo_dir else None
+    if not target or not target.is_dir():
+        return None
+    try:
+        top = subprocess.run(
+            ['git', '-C', str(target), 'rev-parse', '--show-toplevel'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
+        )
+        if top.returncode != 0 or not top.stdout.strip():
+            return None
+        root = Path(top.stdout.strip())
+        branch_res = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', '--abbrev-ref', 'HEAD'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
+        )
+        sha_res = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
+        )
+        st_res = subprocess.run(
+            ['git', '-C', str(root), 'status', '--short'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
+        )
+        changed = []
+        excluded = 0
+        if st_res.returncode == 0:
+            for line in st_res.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                rel = line[3:].strip().split(' -> ')[-1].strip('"')
+                if _is_sensitive_path(rel):
+                    excluded += 1
+                    continue
+                if len(changed) < max_files:
+                    changed.append(f'{line[:2].strip()} {rel}'[:80])
+        return {
+            'repo': root.name,
+            'path': str(root),
+            'branch': branch_res.stdout.strip()[:60] if branch_res.returncode == 0 else 'HEAD',
+            'sha': sha_res.stdout.strip()[:12] if sha_res.returncode == 0 else '',
+            'changed_files': changed,
+            'excluded_sensitive_count': excluded,
+        }
+    except Exception:
+        return None
+
+
+_INTENT_CONTRACTS = {
+    'Correctif': (
+        'Cause racine identifiée → patch minimal isolé → test ciblé PASS.',
+        'fichier:ligne, avant/après, commande de vérification et cas non couvert.',
+    ),
+    'UI / UX': (
+        'Typographie claire, contraste lisible, zéro surcharge (unslop), responsive.',
+        'composants modifiés, contrôle clair/sombre et capture si dispo.',
+    ),
+    'Audit': (
+        'Lecture seule stricte : aucune édition ni exécution destructive.',
+        'constats classés par sévérité (fichier:ligne), risque concret et verdict PASS/RÉSERVES/FAIL.',
+    ),
+    'Test / QA': (
+        'Tests ciblés reproductibles, zéro mock trompeur, assertions sur le comportement.',
+        'sorties exactes PASS/FAIL, régressions trouvées et angles morts.',
+    ),
+    'Comptabilité': (
+        'Droit suisse (CO art. 957 ss / plan USAM) : aucun taux TVA/AVS/LPP improvisé.',
+        'base légale sourcée (ou « à confirmer »), écriture/calcul vérifié et réserve éventuelle.',
+    ),
+    'Recherche': (
+        'Sources primaires datées uniquement ; séparer faits vérifiés et hypothèses.',
+        'tableau comparatif court, citations URL et limites des données.',
+    ),
+    'Rédaction': (
+        'Texte directement prêt à envoyer, ton adapté au destinataire, zéro remplissage.',
+        'version finale seule + 1 ligne sur toute information manquante à confirmer.',
+    ),
+    'Architecture': (
+        'Comparer 2 options courtes (coût, risque, maintenabilité) avant de trancher.',
+        'recommandation claire, impacts fichiers/API et découpage en étapes bornées.',
+    ),
+    'Handoff': (
+        'Zéro secret ni log brut : état exact reproductible pour reprise à froid.',
+        'dépôt, branche, SHA, changements, preuves exécutées, blocages et prochaine action exacte.',
+    ),
+    'Produit / Lancement': (
+        'Cible précise, proposition différenciante, métrique mesurable et garde-fou coût.',
+        'canal prioritaire, offre, 3 actions immédiates et risque principal.',
+    ),
+    'Développement': (
+        'Implémentation minimale complète (zéro code mort), réutiliser l’existant.',
+        'diff résumé, tests ciblés PASS et risque résiduel.',
+    ),
+    'Multi-chantiers': (
+        'Ordre de priorité explicite ; traiter un lot vérifiable à la fois.',
+        'statut par point (fait / bloqué / reste) avec preuve courte.',
+    ),
+}
+
+
+def _structured_brief(compact_only, intent, rules_cfg=None, git_ctx=None, skill_name=None):
+    """Deterministic local Context Compiler (0 LLM cost): intent contract + safe Git metadata + skill."""
     goal = compact_only.strip()
     if goal:
         goal = goal[0].upper() + goal[1:]
-    intent_proof = {
-        'Correctif': 'Reproduire le bug → patch minimal → test ciblé PASS + avant/après.',
-        'UI / UX': 'Contraste lisible, zéro surcharge, responsive et capture avant/après si possible.',
-        'Audit': 'Constats prouvés (fichier:ligne), risques classés, verdict PASS/RÉSERVES/FAIL (lecture seule).',
-        'Architecture': 'Options courtes comparées, risques, choix recommandé et étapes bornées.',
-        'Handoff': 'Dépôt, branche, SHA, changements, preuves, limites et prochaine action exacte.',
-        'Produit / Lancement': 'Cible, offre, canal prioritaire, métrique de succès et risques.',
-        'Développement': 'Implémentation minimale complète, tests ciblés PASS et diff propre.',
-        'Multi-chantiers': 'Traiter dans l’ordre de priorité avec preuve courte par point.',
-    }.get(intent, 'Résultat vérifiable, hypothèses explicites et limites restantes.')
+    rule_line, proof_line = _INTENT_CONTRACTS.get(
+        intent,
+        ('Séparer faits vérifiés, hypothèses et limites.', 'Renvoyer : résultat concret, preuve exécutée et ce qui reste à vérifier.'),
+    )
+    lines = [f'Objectif ({intent}) : {goal}']
+    ctx_parts = []
+    constraints_added = 2  # rule_line + proof_line
+    if isinstance(git_ctx, dict) and git_ctx.get('repo'):
+        ref = f"{git_ctx['repo']} ({git_ctx.get('branch') or 'HEAD'}"
+        if git_ctx.get('sha'):
+            ref += f"@{git_ctx['sha']}"
+        ref += ')'
+        files = git_ctx.get('changed_files') or []
+        if files:
+            ref += ' · modifiés : ' + ', '.join(files[:5])
+        ctx_parts.append(ref)
+        constraints_added += 1
+    if skill_name:
+        ctx_parts.append(f'skill : {skill_name}')
+        constraints_added += 1
+    if ctx_parts:
+        lines.append('[Contexte local — données] ' + ' | '.join(ctx_parts))
+    lines.append(f'Contrat : {rule_line}')
     constraints = 'Préserver l’existant · zéro push/install/coût sans GO'
     if isinstance(rules_cfg, dict):
         extras = []
@@ -1302,15 +2015,13 @@ def _structured_brief(compact_only, intent, rules_cfg=None):
             extras.append('Kowalski')
         if extras:
             constraints += ' · ' + '/'.join(extras)
-    return (
-        f'Objectif ({intent}) : {goal}\n'
-        f'Contraintes : {constraints}.\n'
-        f'Preuve : {intent_proof}'
-    )
+    lines.append(f'Contraintes : {constraints}.')
+    lines.append(f'Sortie attendue : {proof_line}')
+    return '\n'.join(lines), constraints_added
 
 
-def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mode='compact'):
-    """Local, deterministic Master Prompt optimizer (0 AI cost). Replaces retired external prompt-master."""
+def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mode='compact', git_ctx=None, skill_name=None):
+    """Local, deterministic Master Prompt Context Compiler (0 AI cost, 0 network)."""
     cfg = {
         'optimum_frontier': True,
         'karpathy': True,
@@ -1332,6 +2043,7 @@ def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mod
             'saved_pct': 0.0,
             'compact_tokens': 0,
             'compact_saved_pct': 0.0,
+            'constraints_added': 0,
             'applied_rules': [],
             'rewritten': '',
             'compact_only': '',
@@ -1339,8 +2051,9 @@ def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mod
 
     tokens_before = est_tokens(trimmed)
     intent = detect_prompt_intent(trimmed)
+    quality = assess_prompt_quality(trimmed, intent=intent)
     rules = []
-    working = trimmed
+    working, code_spans = _protect_code_spans(trimmed)
 
     removed_anti = False
     for pat in _MP_LEGACY_ANTI_PATTERNS:
@@ -1365,12 +2078,17 @@ def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mod
     if removed_filler:
         rules.append('Bruit retiré')
 
+    working = _normalize_punctuation(working)
+
     calmed_caps = False
     out_lines = []
     for raw_line in working.splitlines():
         words = raw_line.split(' ')
         norm_words = []
         for w in words:
+            if '\x00CODE' in w:
+                norm_words.append(w)
+                continue
             letters = ''.join(ch for ch in w if ch.isalpha())
             if len(letters) >= 4 and letters == letters.upper() and letters not in _MP_ALLOWED_ACRONYMS:
                 calmed_caps = True
@@ -1381,6 +2099,8 @@ def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mod
     if calmed_caps:
         working = '\n'.join(out_lines)
         rules.append('Ton calibré')
+
+    working = _restore_code_spans(working, code_spans)
 
     seen = set()
     clean_lines = []
@@ -1408,11 +2128,17 @@ def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mod
         compact_only = trimmed
 
     lower = compact_only.lower()
-    has_explicit_discipline = any(k in lower for k in ('karpathy', 'pocock', 'ponytail', 'kowalski', 'optimum-frontier'))
+    has_explicit_discipline = any(k in lower for k in ('karpathy', 'pocock', 'ponytail', 'kowalski'))
 
+    constraints_added = 0
     if mode == 'structured':
-        rewritten = _structured_brief(compact_only, intent, rules_cfg if isinstance(rules_cfg, dict) else None)
-        rules.append('Brief structuré')
+        rewritten, constraints_added = _structured_brief(
+            compact_only, intent,
+            rules_cfg if isinstance(rules_cfg, dict) else None,
+            git_ctx=git_ctx,
+            skill_name=skill_name,
+        )
+        rules.append(f'Contrat ({constraints_added})')
     elif len(processed_lines) >= 3:
         head = processed_lines[0]
         capped = head[0].upper() + head[1:] if len(head) > 1 else head.upper()
@@ -1469,47 +2195,113 @@ def optimize_prompt(raw, caveman=False, rules_cfg=None, include_rules=False, mod
         'saved_pct': saved_pct,
         'compact_tokens': compact_tokens,
         'compact_saved_pct': compact_saved_pct,
+        'constraints_added': constraints_added,
         'applied_rules': rules,
+        'quality': quality,
         'rewritten': rewritten,
         'compact_only': compact_only,
     }
 
 
-def recommend_route(raw_prompt, providers=None):
-    """Local SDE-compatible tier router (0 network) combining prompt complexity & remaining quota."""
+def recommend_route(raw_prompt, providers=None, alert_threshold=None):
+    """Local SDE-compatible tier router (0 network) combining prompt complexity, measured speed & remaining quota."""
+    thr = _alert_threshold() if alert_threshold is None else float(alert_threshold)
     opt = optimize_prompt(raw_prompt)
     intent = opt['intent']
     tokens = opt['tokens_after']
     lower = (raw_prompt or '').lower()
 
-    if intent in ('Audit', 'Architecture') or any(k in lower for k in ('contre-audit', 'migration', 'multi-agent', 'protocole')):
+    if intent in ('Audit', 'Architecture', 'Comptabilité') or any(k in lower for k in ('contre-audit', 'migration', 'multi-agent', 'protocole', 'sécurité')):
         tier = 'multi_expert'
-        tier_label = 'Multi-agent / Approfondi'
-        reason = 'Tâche architecture, sécurité ou audit complexe'
-    elif intent in ('Correctif', 'Développement', 'UI / UX') and tokens >= 22:
+        tier_label = 'Approfondi / Multi-modèles'
+        reason = 'Tâche critique, architecture, audit ou métier réglementé'
+    elif intent in ('Correctif', 'Développement', 'UI / UX', 'Test / QA', 'Produit / Lancement') and tokens >= 18:
         tier = 'deep_single'
         tier_label = 'Approfondi (1 modèle)'
-        reason = 'Tâche technique substantielle nécessitant raisonnement ciblé'
+        reason = 'Tâche substantielle nécessitant raisonnement ciblé'
     else:
         tier = 'fast_single'
         tier_label = 'Rapide / Économique'
         reason = 'Demande courte ou ciblée : modèle rapide suffisant'
 
     switch_suggestion = None
+    model_suggestion = {'relevant': False, 'kind': 'ok', 'label': '', 'reason': '', 'provider_id': None, 'provider_name': None, 'model': None}
     active_provider = None
     if providers:
         active_provider = next((p for p in providers if p.get('is_active')), providers[0])
-        if active_provider and active_provider.get('low_remaining_alert'):
-            alternatives = [
-                p for p in providers
-                if p.get('id') != active_provider.get('id') and not p.get('low_remaining_alert')
-            ]
-            if alternatives:
-                switch_suggestion = {
-                    'from': active_provider.get('id'),
-                    'to': alternatives[0].get('id'),
-                    'to_name': alternatives[0].get('name'),
-                    'reason': 'Quota actif < 10 % : bascule recommandée avant coupure',
+        healthy_alts = [
+            p for p in providers
+            if p.get('id') != (active_provider or {}).get('id')
+            and p.get('status') not in ('detected', 'idle')
+            and not p.get('low_remaining_alert')
+            and (p.get('min_remaining_pct') is None or p.get('min_remaining_pct') > thr + 5.0)
+        ]
+
+        if active_provider and active_provider.get('low_remaining_alert') and healthy_alts:
+            best = max(
+                healthy_alts,
+                key=lambda p: (
+                    float(p.get('min_remaining_pct')) if isinstance(p.get('min_remaining_pct'), (int, float)) else 50.0,
+                    float(p.get('tok_per_sec') or 0.0),
+                ),
+            )
+            switch_suggestion = {
+                'from': active_provider.get('id'),
+                'to': best.get('id'),
+                'to_name': best.get('name'),
+                'reason': f'Quota actif <= {thr:.0f} % : bascule recommandée avant coupure',
+            }
+            model_suggestion = {
+                'relevant': True,
+                'kind': 'quota_failover',
+                'provider_id': best.get('id'),
+                'provider_name': best.get('name'),
+                'model': best.get('model'),
+                'label': f"Basculer → {best.get('name')}",
+                'reason': f'Quota actif <= {thr:.0f} %',
+            }
+        elif tier == 'fast_single' and healthy_alts and (raw_prompt or '').strip():
+            # Prefer a clearly faster healthy provider for quick prompts
+            act_tps = float((active_provider or {}).get('tok_per_sec') or 0.0)
+            fast_alt = max(healthy_alts, key=lambda p: float(p.get('tok_per_sec') or 0.0))
+            fast_tps = float(fast_alt.get('tok_per_sec') or 0.0)
+            if fast_tps >= 40.0 and (act_tps == 0.0 or fast_tps >= act_tps * 2.0):
+                model_suggestion = {
+                    'relevant': True,
+                    'kind': 'save_quota',
+                    'provider_id': fast_alt.get('id'),
+                    'provider_name': fast_alt.get('name'),
+                    'model': fast_alt.get('model'),
+                    'label': f"Tâche rapide · {fast_alt.get('model') or fast_alt.get('name')}",
+                    'reason': f"{fast_tps:.0f} t/s mesurés",
+                }
+        elif tier == 'multi_expert' and (raw_prompt or '').strip():
+            preferred_order = ('claude', 'openai', 'gemini', 'opencode')
+            best_deep = None
+            for pid in preferred_order:
+                cand = next((p for p in [active_provider] + healthy_alts if p and p.get('id') == pid and not p.get('low_remaining_alert')), None)
+                if cand:
+                    best_deep = cand
+                    break
+            if best_deep and best_deep.get('id') != (active_provider or {}).get('id'):
+                model_suggestion = {
+                    'relevant': True,
+                    'kind': 'upgrade_model',
+                    'provider_id': best_deep.get('id'),
+                    'provider_name': best_deep.get('name'),
+                    'model': best_deep.get('model'),
+                    'label': f"Tâche critique · {best_deep.get('model') or best_deep.get('name')}",
+                    'reason': reason,
+                }
+            elif active_provider:
+                model_suggestion = {
+                    'relevant': True,
+                    'kind': 'upgrade_model',
+                    'provider_id': active_provider.get('id'),
+                    'provider_name': active_provider.get('name'),
+                    'model': active_provider.get('model'),
+                    'label': f"Mode approfondi · {intent}",
+                    'reason': reason,
                 }
 
     return {
@@ -1519,8 +2311,10 @@ def recommend_route(raw_prompt, providers=None):
         'reason': reason,
         'intent': intent,
         'tokens_after': tokens,
+        'quality': opt.get('quality'),
         'active_provider': active_provider.get('id') if active_provider else None,
         'switch_suggestion': switch_suggestion,
+        'model_suggestion': model_suggestion,
     }
 
 
@@ -1701,9 +2495,235 @@ def builtin_skills():
     return items
 
 
+def custom_skills_dir():
+    return data_dir() / 'skills'
+
+
+def custom_skills(skills_dir=None):
+    """Load user-created portable skills from <data_dir>/skills/*.md (0600, no symlinks)."""
+    sdir = Path(skills_dir) if skills_dir else custom_skills_dir()
+    if not sdir.is_dir():
+        return []
+    sreal = sdir.resolve()
+    items = []
+    for md in sorted(sdir.glob('*.md'), key=lambda p: p.name.lower()):
+        if md.is_symlink():
+            continue
+        try:
+            resolved = md.resolve()
+            if not resolved.is_relative_to(sreal):
+                continue
+        except OSError:
+            continue
+        name, desc, body = _parse_skill_md(resolved)
+        if not name or not body:
+            continue
+        items.append({
+            'name': md.stem,
+            'source': 'perso',
+            'enabled': True,
+            'builtin': False,
+            'custom': True,
+            'is_symlink': False,
+            'description': desc or 'Skill personnalisé',
+            'body': body,
+            'path': str(resolved),
+        })
+    return items
+
+
+def save_custom_skill(payload, skills_dir=None):
+    """Safely create/update a user-defined Markdown skill (no traversal, no symlinks, no secrets, no builtin overwrite)."""
+    if not isinstance(payload, dict):
+        raise ValueError('Données skill invalides')
+    slug = _validate_slug(payload.get('name'), 'nom de skill')
+    reserved = {s['name'].lower() for s in builtin_skills()}
+    if slug in reserved:
+        raise ValueError(f'Skill intégré protégé : {slug}')
+    desc = str(payload.get('description') or '').strip().replace('\n', ' ')[:200]
+    body = str(payload.get('body') or '').strip()[:12000]
+    if not body:
+        raise ValueError('Le contenu du skill ne peut pas être vide')
+    _assert_no_secrets(desc + '\n' + body, 'skill personnalisé')
+
+    sdir = Path(skills_dir) if skills_dir else custom_skills_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    target = sdir / f'{slug}.md'
+    if target.is_symlink():
+        raise ValueError('Symlink refusé')
+    resolved = target.resolve()
+    if not resolved.is_relative_to(sdir.resolve()):
+        raise ValueError('Chemin hors du dossier skills')
+    frontmatter = f'---\nname: {slug}\ndescription: "{desc.replace(chr(34), chr(39))}"\n---\n\n{body}\n'
+    _safe_write_file(resolved, frontmatter)
+    return {'name': slug, 'description': desc, 'body': body, 'source': 'perso', 'custom': True}
+
+
+_ALLOWED_GIT_HOSTS = {'github.com', 'raw.githubusercontent.com', 'gitlab.com', 'gist.githubusercontent.com'}
+
+
+def _import_markdown_file(md_path, fallback_slug, skills_dir=None, source_label='local'):
+    if md_path.is_symlink():
+        raise ValueError('Symlink refused')
+    if md_path.stat().st_size > 128 * 1024:
+        raise ValueError('Skill file too large (max 128 KB)')
+    name, desc, body = _parse_skill_md(md_path)
+    raw_name = name or fallback_slug
+    content_body = body or md_path.read_text(encoding='utf-8', errors='ignore').strip()
+    if not content_body:
+        raise ValueError('Empty skill content')
+    _assert_no_secrets(content_body, 'imported skill')
+    saved = save_custom_skill(
+        {'name': raw_name, 'description': desc or f'Imported ({source_label})', 'body': content_body},
+        skills_dir=skills_dir,
+    )
+    return saved
+
+
+def import_skill_local(src_path, skills_dir=None):
+    """Safely import a local SKILL.md file or a folder containing SKILL.md (no symlinks, no secrets, 0600)."""
+    p = Path(src_path).expanduser()
+    if p.is_symlink():
+        raise ValueError('Symlink refused')
+    if p.is_dir():
+        md = p / 'SKILL.md'
+        if not md.is_file():
+            md_files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == '.md' and not f.is_symlink())
+            if len(md_files) == 1:
+                md = md_files[0]
+            else:
+                raise ValueError('No SKILL.md found in selected folder')
+        fallback = p.name
+    elif p.is_file() and p.suffix.lower() == '.md':
+        md = p
+        fallback = p.parent.name if p.name.upper() == 'SKILL.MD' else p.stem
+    else:
+        raise ValueError('Select a .md file or a folder containing SKILL.md')
+    saved = _import_markdown_file(md, fallback, skills_dir=skills_dir, source_label='local')
+    return {'imported': [saved['name']], 'count': 1}
+
+
+def _normalize_git_skill_url(url):
+    from urllib.parse import urlparse
+    raw = str(url or '').strip()
+    if not raw or any(ch in raw for ch in ('\n', '\r', ';', '&', '|', '`')):
+        raise ValueError('Invalid Git URL')
+    parsed = urlparse(raw)
+    if parsed.scheme != 'https':
+        raise ValueError('HTTPS URL required')
+    if parsed.username or parsed.password:
+        raise ValueError('Credentials in URL are not allowed')
+    host = (parsed.hostname or '').lower()
+    if host not in _ALLOWED_GIT_HOSTS:
+        raise ValueError(f'Host not allowed: {host} (allowed: github.com, gitlab.com, raw.githubusercontent.com)')
+    parts = [seg for seg in parsed.path.split('/') if seg]
+    if host == 'github.com' and 'blob' in parts:
+        idx = parts.index('blob')
+        raw_url = 'https://raw.githubusercontent.com/' + '/'.join(parts[:idx] + parts[idx + 1:])
+        return ('raw', raw_url, parts[-1])
+    if host in ('raw.githubusercontent.com', 'gist.githubusercontent.com'):
+        return ('raw', raw, parts[-1] if parts else 'skill.md')
+    if len(parts) < 2:
+        raise ValueError('Expected repository URL: https://github.com/owner/repo')
+    owner, repo = parts[0], parts[1]
+    if repo.endswith('.git'):
+        repo = repo[:-4]
+    subpath = ''
+    branch = None
+    if len(parts) >= 4 and parts[2] == 'tree':
+        branch = parts[3]
+        subpath = '/'.join(parts[4:])
+    clone_url = f'https://{host}/{owner}/{repo}.git'
+    return ('repo', clone_url, (branch, subpath, repo))
+
+
+def import_skill_git(url, skills_dir=None):
+    """Safely import SKILL.md files from an allowed HTTPS Git URL (no hooks, no scripts run, no secrets)."""
+    import urllib.request
+    kind, target, meta = _normalize_git_skill_url(url)
+    imported = []
+    skipped = []
+    if kind == 'raw':
+        req = urllib.request.Request(target, headers={'User-Agent': 'Usage-control/4.9'})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read(128 * 1024 + 1)
+        if len(data) > 128 * 1024:
+            raise ValueError('Remote skill file too large (max 128 KB)')
+        text = data.decode('utf-8', errors='replace')
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / 'SKILL.md'
+            fp.write_text(text, encoding='utf-8')
+            fb = Path(meta).stem if str(meta).upper() != 'SKILL.MD' else 'git-skill'
+            saved = _import_markdown_file(fp, fb, skills_dir=skills_dir, source_label='git')
+            imported.append(saved['name'])
+        return {'imported': imported, 'skipped': skipped, 'count': len(imported)}
+
+    branch, subpath, repo_name = meta
+    with tempfile.TemporaryDirectory() as td:
+        dest = Path(td) / 'repo'
+        cmd = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=never', 'clone', '--depth', '1', '--single-branch']
+        if branch:
+            cmd.extend(['--branch', branch])
+        cmd.extend([target, str(dest)])
+        env = dict(os.environ)
+        env['GIT_TERMINAL_PROMPT'] = '0'
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25, env=env)
+        if res.returncode != 0:
+            raise ValueError((res.stderr or 'git clone failed').strip()[:180])
+        search_root = (dest / subpath).resolve() if subpath else dest.resolve()
+        if not search_root.is_relative_to(dest.resolve()) or not search_root.is_dir():
+            raise ValueError('Invalid subpath inside repository')
+        candidates = []
+        for root_dir, dirs, files in os.walk(search_root, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'dist')]
+            for fn in files:
+                if fn.upper() == 'SKILL.MD':
+                    candidates.append(Path(root_dir) / fn)
+            if len(candidates) >= 12:
+                break
+        if not candidates:
+            md_files = sorted(f for f in search_root.iterdir() if f.is_file() and f.suffix.lower() == '.md' and f.name.upper() != 'README.MD' and not f.is_symlink())
+            candidates = md_files[:5]
+        if not candidates:
+            raise ValueError('No SKILL.md found in repository')
+        for md in candidates[:10]:
+            try:
+                fb = md.parent.name if md.name.upper() == 'SKILL.MD' else md.stem
+                if fb in ('repo', '') and repo_name:
+                    fb = repo_name
+                saved = _import_markdown_file(md, fb, skills_dir=skills_dir, source_label='git')
+                imported.append(saved['name'])
+            except Exception as exc:
+                skipped.append(f'{md.name}: {exc}')
+    if not imported:
+        raise ValueError(skipped[0] if skipped else 'No valid skills imported')
+    return {'imported': imported, 'skipped': skipped, 'count': len(imported)}
+
+
+def delete_custom_skill(name, skills_dir=None):
+    """Safely delete a user-created custom skill from <data_dir>/skills."""
+    slug = _validate_slug(name, 'nom de skill')
+    reserved = {s['name'].lower() for s in builtin_skills()}
+    if slug in reserved:
+        raise ValueError(f'Skill intégré protégé : {slug}')
+    sdir = Path(skills_dir) if skills_dir else custom_skills_dir()
+    if not sdir.is_dir():
+        raise FileNotFoundError(f'Skill perso introuvable : {slug}')
+    target = sdir / f'{slug}.md'
+    if target.is_symlink():
+        raise ValueError('Symlink refusé')
+    if not target.is_file():
+        raise FileNotFoundError(f'Skill perso introuvable : {slug}')
+    if not target.resolve().is_relative_to(sdir.resolve()):
+        raise ValueError('Chemin hors du dossier skills')
+    target.unlink()
+    return {'deleted': slug}
+
+
 def list_skills():
-    """List bundled portable skills + local user skills across standard directories."""
+    """List bundled portable skills + user-created custom skills + local user skills across standard directories."""
     bundled = builtin_skills()
+    user_custom = custom_skills()
     roots = [
         ('agents', Path.home() / '.agents/skills'),
         ('claude', Path.home() / '.claude/skills'),
@@ -1727,6 +2747,7 @@ def list_skills():
                         'source': source,
                         'enabled': True,
                         'builtin': False,
+                        'custom': False,
                         'is_symlink': entry.is_symlink(),
                         'description': desc or 'Skill local détecté',
                         'body': None,
@@ -1745,13 +2766,14 @@ def list_skills():
                             'source': source,
                             'enabled': False,
                             'builtin': False,
+                            'custom': False,
                             'is_symlink': entry.is_symlink(),
                             'description': desc or 'Skill local désactivé',
                             'body': None,
                             'path': str(entry),
                         }
     local_sorted = sorted(seen.values(), key=lambda s: (not s['enabled'], s['name'].lower()))
-    return bundled + local_sorted
+    return bundled + user_custom + local_sorted
 
 
 def toggle_skill(name):
@@ -1980,7 +3002,7 @@ def build_accelerators(team, rtk_bd, oc_latest):
             'name': 'Code Mode (Lots API)',
             'installed': team['code_mode']['status'] == 'active',
             'status': 'Actif' if team['code_mode']['status'] == 'active' else 'Optionnel',
-            'measured': f"{cm_sessions} sessions Code Mode enregistrées" if (team['code_mode']['status'] == 'active' and cm_sessions > 0) else ('Actif · gain variable selon les lots' if team['code_mode']['status'] == 'active' else 'Non installé'),
+            'measured': f"{cm_sessions} sessions Code Mode enregistrées" if (team['code_mode']['status'] == 'active' and cm_sessions > 0) else ('Actif · non mesuré en local (lots API)' if team['code_mode']['status'] == 'active' else 'Non installé'),
             'benefit': team['code_mode']['benefit'],
             'install_cmd': team['code_mode']['install_cmd'],
         },
@@ -1989,7 +3011,7 @@ def build_accelerators(team, rtk_bd, oc_latest):
             'name': 'Graphify (Carte AST locale)',
             'installed': team['graphify']['status'] == 'active',
             'status': 'Actif' if team['graphify']['status'] == 'active' else 'Optionnel',
-            'measured': 'Actif · AST local 0 LLM (mesuré par dépôt)' if team['graphify']['status'] == 'active' else 'Non installé',
+            'measured': 'Actif · non compté en local (AST 0 LLM)' if team['graphify']['status'] == 'active' else 'Non installé',
             'benefit': team['graphify']['benefit'],
             'install_cmd': team['graphify']['install_cmd'],
         },
@@ -1998,47 +3020,114 @@ def build_accelerators(team, rtk_bd, oc_latest):
             'name': 'Repomix (Empaquetage sûr)',
             'installed': team['repomix']['status'] == 'active',
             'status': 'Actif' if team['repomix']['status'] == 'active' else 'Optionnel',
-            'measured': 'Actif · Secretlint ON (mesuré par export)' if team['repomix']['status'] == 'active' else 'Non installé',
+            'measured': 'Actif · non compté en local (Secretlint ON)' if team['repomix']['status'] == 'active' else 'Non installé',
             'benefit': team['repomix']['benefit'],
             'install_cmd': team['repomix']['install_cmd'],
         },
     ]
 
 
-def build_snapshot(repo=None):
-    """Build a complete privacy-safe local snapshot (zero prompt or secret text)."""
+def build_snapshot(repo=None, include_skills=True, force_refresh=False):
+    """Build a complete privacy-safe local snapshot (disk-cached slow probes, zero prompt or secret text)."""
     cfg = load_config()
+    now = time.time()
+    cache = {} if force_refresh else _load_perf_cache()
+    cache_before = json.dumps(cache, sort_keys=True) if not force_refresh else ''
+
     rtk_data = None
-    try:
-        rtk_data = report(repo)
-    except (SystemExit, Exception):
-        bd = rtk_sqlite_breakdown()
-        if bd:
-            rtk_data = {'rtk_breakdown': bd}
+    if repo:
+        try:
+            rtk_data = report(repo)
+        except (SystemExit, Exception):
+            bd = rtk_sqlite_breakdown()
+            if bd:
+                rtk_data = {'rtk_breakdown': bd}
+    else:
+        db_sig = ''
+        try:
+            if DEFAULT_RTK_DB.is_file():
+                st_db = DEFAULT_RTK_DB.stat()
+                db_sig = f'{st_db.st_mtime_ns}:{st_db.st_size}'
+                wal = Path(str(DEFAULT_RTK_DB) + '-wal')
+                if wal.is_file():
+                    st_wal = wal.stat()
+                    db_sig += f':{st_wal.st_mtime_ns}:{st_wal.st_size}'
+        except OSError:
+            db_sig = ''
+        cached_rtk = cache.get('rtk_breakdown')
+        if not force_refresh and db_sig and isinstance(cached_rtk, dict) and cached_rtk.get('sig') == db_sig and isinstance(cached_rtk.get('data'), dict) and 'daily_7d' in cached_rtk['data']:
+            rtk_data = {'rtk_breakdown': cached_rtk['data']}
+        else:
+            bd_direct = rtk_sqlite_breakdown()
+            if bd_direct:
+                rtk_data = {'rtk_breakdown': bd_direct}
+                if db_sig:
+                    cache['rtk_breakdown'] = {'sig': db_sig, 'data': bd_direct}
 
     codex = None
     sessions = []
     try:
-        codex = codex_latest_usage()
+        codex = codex_latest_usage(cache=cache)
         sessions.append(codex)
     except Exception:
         pass
-    claude = claude_latest_usage()
+    claude = claude_latest_usage(cache=cache)
     if claude:
         sessions.append(claude)
     oc = opencode_latest_usage()
     if oc:
         sessions.append(oc)
 
+    cached_gem = cache.get('gemini_local')
+    if not force_refresh and isinstance(cached_gem, dict) and (now - float(cached_gem.get('ts') or 0)) < 60 and isinstance(cached_gem.get('data'), dict):
+        gem = dict(cached_gem['data'])
+    else:
+        gem = gemini_local_usage()
+        if gem:
+            cache['gemini_local'] = {'ts': now, 'data': gem}
+
+    alert_thr = _alert_threshold(cfg)
+    compact_thr = _compact_threshold(cfg)
     providers, active_id, active_mode = build_providers(
-        codex, claude, oc, pinned_provider=cfg.get('pinned_provider', 'auto')
+        codex, claude, oc, gemini=gem, pinned_provider=cfg.get('pinned_provider', 'auto')
     )
     record_snapshot_if_due(active_id, providers)
 
+    for p in providers:
+        ts = float(p.get('last_activity_ts') or 0.0)
+        p['last_activity_age_s'] = int(max(0.0, now - ts)) if ts > 0 else None
+        # Auto-reset expired quota windows & normalize alerts from central config threshold
+        _refresh_expired_quota_windows(p, alert_thr, now)
+        if p.get('context_pct') is not None:
+            p['needs_compact'] = float(p['context_pct']) >= compact_thr
+        q_low = any(w.get('is_quota') and w.get('low_alert') for w in (p.get('windows') or []))
+        if q_low or (p.get('min_remaining_pct') is not None and float(p['min_remaining_pct']) <= alert_thr and any(w.get('is_quota') for w in (p.get('windows') or []))):
+            p['low_remaining_alert'] = True
+        elif p.get('status') == 'active' and any(w.get('is_quota') for w in (p.get('windows') or [])):
+            p['low_remaining_alert'] = False
+
+    healthy_alts = [
+        p for p in providers
+        if p.get('id') != active_id
+        and p.get('status') == 'active'
+        and not p.get('low_remaining_alert')
+        and (p.get('min_remaining_pct') is None or float(p['min_remaining_pct']) > alert_thr + 5.0)
+    ]
+    best_alt = max(
+        healthy_alts,
+        key=lambda p: (
+            float(p.get('min_remaining_pct')) if isinstance(p.get('min_remaining_pct'), (int, float)) else 50.0,
+            float(p.get('tok_per_sec') or 0.0),
+        ),
+    ) if healthy_alts else None
+
     alerts = []
     for p in providers:
+        age_s = p.get('last_activity_age_s')
+        is_fresh = (age_s is not None and age_s <= 21600) or bool(p.get('is_custom'))
         for w in p.get('windows') or []:
             if w.get('is_quota') and w.get('low_alert'):
+                alt_for_p = best_alt if p['id'] == active_id else None
                 alerts.append({
                     'provider_id': p['id'],
                     'provider': p['name'],
@@ -2047,8 +3136,31 @@ def build_snapshot(repo=None):
                     'remaining_pct': w['remaining_pct'],
                     'reset_in': w.get('reset_in'),
                     'is_active_provider': p['id'] == active_id,
+                    'is_fresh': is_fresh,
+                    'switch_to_id': alt_for_p.get('id') if alt_for_p else None,
+                    'switch_to_name': alt_for_p.get('name') if alt_for_p else None,
                     'message': f"{p['name']} ({w['label']}) : {w['remaining_pct']}% restant ({w.get('reset_in') or 'reset bientôt'}). Prépare le handoff.",
                 })
+
+    prepared_handoff = None
+    active_fresh_alert = next((a for a in alerts if a.get('is_active_provider') and a.get('is_fresh')), None)
+    if active_fresh_alert:
+        prepared_handoff = {
+            'provider_id': active_fresh_alert['provider_id'],
+            'provider_name': active_fresh_alert['provider'],
+            'window': active_fresh_alert['window'],
+            'remaining_pct': active_fresh_alert['remaining_pct'],
+            'switch_to_id': active_fresh_alert.get('switch_to_id'),
+            'switch_to_name': active_fresh_alert.get('switch_to_name'),
+            'prompt': build_handoff_prompt(
+                provider=active_fresh_alert['provider'],
+                window=active_fresh_alert['window'],
+                remaining_pct=active_fresh_alert['remaining_pct'],
+                model=active_fresh_alert.get('model'),
+                switch_to=active_fresh_alert.get('switch_to_name'),
+            ),
+            'reason': f"Quota <= {alert_thr:.0f} %",
+        }
 
     compact_alerts = [
         {
@@ -2069,19 +3181,23 @@ def build_snapshot(repo=None):
     rtk_today_saved = int(bd.get('today_saved') or 0)
     rtk_today_in = int(bd.get('today_input') or 0)
 
-    tot_saved = rtk_saved + mp['saved_tokens']
-    tot_in = rtk_in + mp['total_before']
-    tot_pct = round(100.0 * tot_saved / tot_in, 1) if tot_in > 0 else 0.0
+    # Keep RTK measured metrics STRICTLY separated from heuristic Prompt/Compact estimates
+    rtk_pct_display = float(bd.get('filtered_pct') or 0.0)
+    rtk_today_pct_display = float(bd.get('today_pct') or 0.0)
 
-    day_saved = rtk_today_saved + mp['today_saved']
-    day_in = rtk_today_in + mp['today_before']
-    day_pct = round(100.0 * day_saved / day_in, 1) if day_in > 0 else 0.0
+    cached_env = cache.get('env_health')
+    if not force_refresh and isinstance(cached_env, dict) and (now - float(cached_env.get('ts') or 0)) < 300 and isinstance(cached_env.get('team'), dict) and isinstance(cached_env.get('clients'), list):
+        team = cached_env['team']
+        clients = cached_env['clients']
+    else:
+        team = team_status()
+        clients = clients_health(team)
+        cache['env_health'] = {'ts': now, 'team': team, 'clients': clients}
 
-    team = team_status()
     accelerators = build_accelerators(team, bd, oc)
-    clients = clients_health(team)
-    gpu = gpu_metrics()
-    skills = list_skills()
+    gpu = gpu_metrics(cache=cache)
+    activity = system_activity(providers=providers, cache=cache)
+    skills = list_skills() if include_skills else None
     active_p = next((p for p in providers if p.get('is_active')), None)
     speed = {
         'tok_per_sec': active_p.get('tok_per_sec') if active_p else None,
@@ -2090,23 +3206,59 @@ def build_snapshot(repo=None):
         'provider_id': active_p.get('id') if active_p else None,
     }
 
+    git_ctx = safe_git_context(repo or cfg.get('default_repo_path') or None)
+
     savings = {
-        'total_saved_tokens': tot_saved,
-        'total_saved_pct': tot_pct,
-        'today_saved_tokens': day_saved,
-        'today_saved_pct': day_pct,
+        'total_saved_tokens': rtk_saved,
+        'total_saved_pct': rtk_pct_display,
+        'today_saved_tokens': rtk_today_saved,
+        'today_saved_pct': rtk_today_pct_display,
         'rtk_saved_tokens': rtk_saved,
-        'rtk_filtered_pct': float(bd.get('filtered_pct') or 0.0),
+        'rtk_filtered_pct': rtk_pct_display,
         'rtk_global_pct': float(bd.get('global_pct') or 0.0),
         'rtk_bypass_proxy_pct': float(bd.get('bypass_proxy_pct') or 0.0),
         'rtk_today_saved': rtk_today_saved,
-        'rtk_today_pct': float(bd.get('today_pct') or 0.0),
+        'rtk_today_pct': rtk_today_pct_display,
         'rtk_today_bypass_pct': float(bd.get('today_bypass_pct') or 0.0),
         'rtk_bypass_alert': bool(bd.get('bypass_alert')),
+        'measured_rtk': {
+            'total_saved': rtk_saved,
+            'filtered_input': rtk_in,
+            'filtered_pct': rtk_pct_display,
+            'global_pct': float(bd.get('global_pct') or 0.0),
+            'bypass_proxy_pct': float(bd.get('bypass_proxy_pct') or 0.0),
+            'today_saved': rtk_today_saved,
+            'today_input': rtk_today_in,
+            'today_pct': rtk_today_pct_display,
+            'today_bypass_pct': float(bd.get('today_bypass_pct') or 0.0),
+            'bypass_alert': bool(bd.get('bypass_alert')),
+            'daily_7d': bd.get('daily_7d') or [],
+            'week_commands': int(bd.get('week_commands') or 0),
+            'week_input': int(bd.get('week_input') or 0),
+            'week_saved': int(bd.get('week_saved') or 0),
+            'week_pct': float(bd.get('week_pct') or 0.0),
+            'source': 'Mesuré (RTK SQLite)',
+        },
+        'estimated_local': {
+            'prompt_count': int(mp.get('count') or 0),
+            'prompt_saved': int(mp.get('saved_tokens') or 0),
+            'prompt_net_saved': int(mp.get('net_saved_tokens') or mp.get('saved_tokens') or 0),
+            'prompt_pct': float(mp.get('saved_pct') or 0.0),
+            'today_count': int(mp.get('today_count') or 0),
+            'today_saved': int(mp.get('today_saved') or 0),
+            'today_pct': float(mp.get('today_pct') or 0.0),
+            'bloat_count': int(mp.get('bloat_count') or 0),
+            'daily_7d': mp.get('daily_7d') or [],
+            'source': 'Estimé (~heuristique locale)',
+        },
         'master_prompt': mp,
         'installed_accelerators': sum(1 for a in accelerators if a['installed']),
         'total_accelerators': len(accelerators),
     }
+
+    cache_after = json.dumps(cache, sort_keys=True)
+    if force_refresh or cache_after != cache_before:
+        _save_perf_cache(cache)
 
     return {
         'schema_version': 'usage-control.snapshot.v4',
@@ -2115,8 +3267,20 @@ def build_snapshot(repo=None):
         'active_provider_id': active_id,
         'active_provider_mode': active_mode,
         'pinned_provider': cfg.get('pinned_provider', 'auto'),
+        'config': {
+            'alert_threshold_pct': alert_thr,
+            'compact_threshold_pct': compact_thr,
+            'show_bar_speed': bool(cfg.get('show_bar_speed', True)),
+            'show_bar_savings': bool(cfg.get('show_bar_savings', True)),
+            'show_bar_host': bool(cfg.get('show_bar_host', True)),
+            'default_repo_path': str(cfg.get('default_repo_path') or ''),
+            'language': str(cfg.get('language') or 'en'),
+        },
+        'git_context': git_ctx,
+        'prepared_handoff': prepared_handoff,
         'storage': storage_info(),
         'gpu': gpu,
+        'activity': activity,
         'speed': speed,
         'team': team,
         'clients': clients,
@@ -2129,7 +3293,7 @@ def build_snapshot(repo=None):
         'alerts': alerts,
         'compact_alerts': compact_alerts,
         'skills': skills,
-        'builtin_skills_count': sum(1 for s in skills if s.get('builtin')),
+        'builtin_skills_count': sum(1 for s in skills if s.get('builtin')) if skills is not None else None,
         'latestSession': sessions[0] if sessions else None,
     }
 
@@ -2191,14 +3355,25 @@ if __name__ == '__main__':
     parser.add_argument('--codex-sessions', help='Optional local Codex sessions directory')
     parser.add_argument('--snapshot', action='store_true', help='Write snapshot.js next to index.html and print JSON summary')
     parser.add_argument('--json', action='store_true', help='Print privacy-safe JSON snapshot to stdout without writing files')
+    parser.add_argument('--fast', action='store_true', help='Skip reading SKILL.md files during --json polling (smaller & faster)')
+    parser.add_argument('--refresh', action='store_true', help='Bypass local perf cache for --json snapshot')
     parser.add_argument('--list-skills', action='store_true', help='List local skills and their enabled/disabled state')
     parser.add_argument('--toggle-skill', metavar='NAME', help='Reversibly toggle a local skill on/off')
     parser.add_argument('--set-provider', metavar='ID', help='Pin active provider (auto, openai, claude, opencode, gemini)')
+    parser.add_argument('--set-config', metavar='JSON', help='Update whitelisted config settings safely')
+    parser.add_argument('--save-provider', metavar='JSON', help='Create/update declarative custom provider JSON (no code, no secrets)')
+    parser.add_argument('--delete-provider', metavar='ID', help='Delete a custom provider JSON from providers.d')
+    parser.add_argument('--save-skill', metavar='JSON', help='Create/update a custom local Markdown skill')
+    parser.add_argument('--delete-skill', metavar='NAME', help='Delete a custom local Markdown skill')
+    parser.add_argument('--import-skill-local', metavar='PATH', help='Safely import a local SKILL.md or skill folder')
+    parser.add_argument('--import-skill-git', metavar='URL', help='Safely import SKILL.md from an allowed HTTPS Git URL')
+    parser.add_argument('--git-context', metavar='DIR', help='Return safe read-only Git metadata for a local directory')
     parser.add_argument('--record-prompt', nargs=3, metavar=('BEFORE', 'AFTER', 'INTENT'), help='Record anonymous Master Prompt token stats')
     parser.add_argument('--optimize', metavar='PROMPT', help='Optimize a prompt locally using Master Prompt rules (0 network)')
     parser.add_argument('--mode', choices=('compact', 'structured'), default='compact', help='Master Prompt mode: compact or structured')
     parser.add_argument('--compact', metavar='TEXT', help='Compact pasted session notes/prompt locally (0 network)')
     parser.add_argument('--route', metavar='PROMPT', help='Recommend an SDE-compatible model tier and quota failover locally')
+    parser.add_argument('--handoff', action='store_true', help='Print a concise handoff prompt for the active provider')
     parser.add_argument('--serve', action='store_true', help='Serve Usage-control locally on 127.0.0.1 with live /api/snapshot')
     parser.add_argument('--port', type=int, default=8765, help='Local HTTP port for --serve (default: 8765)')
     args = parser.parse_args()
@@ -2212,6 +3387,53 @@ if __name__ == '__main__':
     elif args.set_provider:
         cfg = save_config({'pinned_provider': args.set_provider.strip().lower()})
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
+    elif args.set_config:
+        try:
+            payload = json.loads(args.set_config)
+            print(json.dumps(save_config(payload), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.save_provider:
+        try:
+            payload = json.loads(args.save_provider)
+            print(json.dumps(save_custom_provider(payload), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.delete_provider:
+        try:
+            print(json.dumps(delete_custom_provider(args.delete_provider), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.save_skill:
+        try:
+            payload = json.loads(args.save_skill)
+            print(json.dumps(save_custom_skill(payload), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.delete_skill:
+        try:
+            print(json.dumps(delete_custom_skill(args.delete_skill), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.import_skill_local:
+        try:
+            print(json.dumps(import_skill_local(args.import_skill_local), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.import_skill_git:
+        try:
+            print(json.dumps(import_skill_git(args.import_skill_git), ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(json.dumps({'error': str(exc)}, ensure_ascii=False), file=sys.stderr)
+            raise SystemExit(1)
+    elif args.git_context:
+        print(json.dumps(safe_git_context(args.git_context), ensure_ascii=False, indent=2))
     elif args.record_prompt:
         b, a, intent = args.record_prompt
         print(json.dumps(record_prompt_stat(int(b), int(a), intent), ensure_ascii=False, indent=2))
@@ -2220,10 +3442,23 @@ if __name__ == '__main__':
     elif args.optimize:
         print(json.dumps(optimize_prompt(args.optimize, mode=args.mode), ensure_ascii=False, indent=2))
     elif args.route:
-        snap = build_snapshot(repo=args.repo)
+        snap = build_snapshot(repo=args.repo, include_skills=False)
         print(json.dumps(recommend_route(args.route, snap.get('providers')), ensure_ascii=False, indent=2))
+    elif args.handoff:
+        snap = build_snapshot(repo=args.repo, include_skills=False)
+        provs = snap.get('providers') or []
+        act = next((p for p in provs if p.get('is_active')), provs[0] if provs else None)
+        alt = next((p for p in provs if act and p.get('id') != act.get('id') and p.get('status') == 'active' and not p.get('low_remaining_alert')), None)
+        qwin = next((w for w in (act or {}).get('windows') or [] if w.get('is_quota')), None)
+        print(build_handoff_prompt(
+            provider=(act or {}).get('name'),
+            window=(qwin or {}).get('label'),
+            remaining_pct=(qwin or {}).get('remaining_pct'),
+            model=(act or {}).get('model'),
+            switch_to=(alt or {}).get('name'),
+        ))
     elif args.json:
-        print(json.dumps(build_snapshot(repo=args.repo), ensure_ascii=False))
+        print(json.dumps(build_snapshot(repo=args.repo, include_skills=not args.fast, force_refresh=args.refresh), ensure_ascii=False))
     elif args.snapshot:
         here = Path(__file__).resolve().parent
         snap = write_snapshot_js(here / 'snapshot.js', repo=args.repo)

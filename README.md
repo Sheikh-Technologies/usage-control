@@ -17,6 +17,16 @@
 
 ---
 
+## Nouveautés v5.0.0
+
+- **Anglais par défaut + sélecteur de langue** (`English | Français`) directement dans **Settings** (`config.language = "en"` par défaut).
+- **Quotas OpenAI auto-actualisés** : tri par horodatage d’événement réel sur les 15 sessions récentes et **auto-reset automatique** des fenêtres expirées (`resets_at <= now` → `100 %` restant, alerte levée).
+- **Onglet Savings lisible en 1 coup d’œil** : économie du jour (**`-X tok (-Y% saved)`** sans vs avec RTK), séparation claire **Mesuré (RTK)** vs **Estimé (`~`)**, courbe **7 jours en `%`** et rappel du quota hebdo fournisseur.
+- **Onglet Skills modernisé + import Local & Git sécurisé** : recherche, filtres (`All / Active / Built-in / Custom / Local`), import natif macOS (`.md` ou dossier `SKILL.md`) et import Git HTTPS restreint (`github.com` / `gitlab.com` / `raw.githubusercontent.com`, `core.hooksPath=/dev/null`, `protocol.file.allow=never`, anti-secret, `0600`).
+- **Context Compiler hors ligne** (12 intentions, métadonnées Git locales sûres avec exclusion stricte des secrets), **panneau Settings** (seuils, skills perso, fournisseurs perso déclaratifs sans shell ni clé API), **UI monochrome épurée**, comptage Gemini corrigé (sidecars SQLite ignorés) et **ancrage multi-écrans / Spaces macOS**.
+
+---
+
 ## Pourquoi Usage-control est utile ?
 
 Lorsque vous travaillez au quotidien avec des assistants IA (OpenAI Codex, Claude Code, Google Gemini, OpenCode, Cursor, OpenBot, Terminal…), trois problèmes reviennent constamment :
@@ -46,7 +56,7 @@ Contrairement aux outils réservés aux configurations complexes, **Usage-contro
 ## Installation instantanée (macOS & Windows — zéro compilation)
 
 ### macOS (Apple Silicon & Intel, macOS 14+)
-1. Téléchargez **`UsageControl-v4.4.1-macos.dmg`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest).
+1. Téléchargez **`UsageControl-v5.0.0-macos.dmg`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest).
 2. Ouvrez le `.dmg` et glissez **`Usage-control.app`** dans le dossier **Applications**.
 3. Ouvrez **Usage-control** *(au premier lancement sans certificat Apple payant : clic droit → **Ouvrir** une seule fois)*.
 4. **Vos abonnements IA sont détectés automatiquement** (OpenAI Codex, Claude Code, Google Gemini / Antigravity, OpenCode, Cursor, OpenBot, Copilot, Windsurf…) — zéro clé API, zéro mot de passe à saisir.
@@ -54,7 +64,7 @@ Contrairement aux outils réservés aux configurations complexes, **Usage-contro
 
 ### Windows 10 / 11
 Prérequis : **Python 3** ([python.org](https://www.python.org/downloads/)).
-1. Téléchargez **`UsageControl-v4.4.1-windows.zip`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest) et décompressez-le.
+1. Téléchargez **`UsageControl-v5.0.0-windows.zip`** depuis les [GitHub Releases](https://github.com/Sheikh-Technologies/usage-control/releases/latest) et décompressez-le.
 2. Lancez **`Usage-control.cmd`** (double-clic → ouvre le cockpit en fenêtre dédiée Edge/Chrome), **ou** exécutez `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -Autostart` pour créer le raccourci Bureau et le démarrage automatique.
 3. Vos outils IA locaux (`%USERPROFILE%\.codex`, `.claude`, `.gemini`, `%APPDATA%\Cursor`, etc.) sont détectés automatiquement.
 
@@ -133,7 +143,7 @@ Exécuté hors ligne sur 30 prompts réalistes (`python3 bench/run_bench.py`, 0 
 
 ```bash
 # Construire le .dmg macOS + empreinte SHA-256
-./scripts/package-release.sh 4.2.0
+./scripts/package-release.sh 5.0.0
 ```
 
 La formule Homebrew Cask prête à l’emploi se trouve dans [`Casks/usage-control.rb`](./Casks/usage-control.rb).
@@ -150,7 +160,7 @@ usage-control/
 │   └── usage-control.rb           # Formule Homebrew Cask (macOS 14+)
 ├── scripts/
 │   └── package-release.sh         # Générateur .dmg + SHA-256
-├── test_usage.py                  # Suite de tests unitaires (15 tests, 0 réseau)
+├── test_usage.py                  # Suite de tests unitaires (25 tests, 0 réseau)
 ├── install.sh                     # Compilateur & packager autonome (.app)
 ├── docs/
 │   ├── GUIDE.md                   # Guide d'utilisation et d'optimisation complet
@@ -176,7 +186,7 @@ python3 usage_control.py --json
 
 ## Confidentialité & Sécurité
 
-- **100 % local** : aucun appel réseau sortant, aucun compte requis, aucune télémétrie.
+- **100 % local par défaut** : aucun appel réseau en arrière-plan, aucun compte requis, aucune télémétrie (l’import de skill via URL Git HTTPS est strictement déclenché à la demande de l’utilisateur).
 - **Métadonnées uniquement** : seuls les noms de modèles, compteurs de tokens, fenêtres de quota et statistiques numériques anonymes sont lus ou enregistrés.
 - **Zéro prompt stocké** : le texte de vos prompts n’est jamais écrit dans `metrics.sqlite` ni dans `config.json`.
 - Voir [`SECURITY.md`](./SECURITY.md) pour la politique complète.

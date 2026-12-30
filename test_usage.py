@@ -7,7 +7,9 @@ from pathlib import Path
 
 from usage_control import (
     _with_usage_metrics,
+    assess_prompt_quality,
     build_accelerators,
+    build_handoff_prompt,
     build_providers,
     builtin_skills,
     claude_latest_usage,
@@ -15,6 +17,9 @@ from usage_control import (
     codex_latest_usage,
     compact_text,
     compare,
+    custom_skills,
+    delete_custom_provider,
+    delete_custom_skill,
     detect_extra_providers,
     gpu_metrics,
     list_skills,
@@ -26,8 +31,12 @@ from usage_control import (
     recommend_route,
     record_prompt_stat,
     rtk_sqlite_breakdown,
+    safe_git_context,
     save_config,
+    save_custom_provider,
+    save_custom_skill,
     storage_info,
+    system_activity,
     team_status,
     toggle_skill,
 )
@@ -332,8 +341,9 @@ class TestUsage(unittest.TestCase):
         self.assertEqual(st['mode'], 'structured')
         self.assertEqual(st['prompt_master_status'], 'built-in')
         self.assertIn('Objectif (Correctif)', st['rewritten'])
+        self.assertIn('Contrat :', st['rewritten'])
         self.assertIn('Contraintes :', st['rewritten'])
-        self.assertIn('Preuve :', st['rewritten'])
+        self.assertIn('Sortie attendue :', st['rewritten'])
 
     def test_v45_builtin_portable_skills_and_clients_health(self):
         bi = builtin_skills()
@@ -346,6 +356,296 @@ class TestUsage(unittest.TestCase):
         ch = clients_health()
         c_ids = {c['id'] for c in ch}
         self.assertEqual(c_ids, {'codex', 't3_opencode', 'claude', 'openbot_gemini'})
+
+    def test_v46_rtk_sql_handles_nulls_and_fast_snapshot_skips_skills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'history.db'
+            con = sqlite3.connect(db)
+            con.execute(
+                'CREATE TABLE commands (timestamp TEXT, rtk_cmd TEXT, input_tokens INT, output_tokens INT, saved_tokens INT)'
+            )
+            con.executemany(
+                'INSERT INTO commands VALUES (?, ?, ?, ?, ?)',
+                [
+                    (None, None, 200, 100, 100),
+                    ('2026-12-30T10:00:00Z', 'RTK PROXY git diff', 100, 100, 0),
+                    ('2026-12-30T10:05:00Z', 'rtk:passthrough foo', 300, 300, 0),
+                    ('2026-12-30T10:10:00Z', 'rtk git status', None, None, None),
+                ],
+            )
+            con.commit()
+            con.close()
+            bd = rtk_sqlite_breakdown(db)
+            self.assertEqual(bd['total_commands'], 4)
+            self.assertEqual(bd['bypass_proxy_commands'], 1)
+            self.assertEqual(bd['filtered_commands'], 3)
+            self.assertEqual(bd['total_saved'], 100)
+
+        from usage_control import build_snapshot
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get('USAGE_CONTROL_DATA_DIR')
+            os.environ['USAGE_CONTROL_DATA_DIR'] = td
+            try:
+                fast = build_snapshot(include_skills=False)
+                self.assertIsNone(fast['skills'])
+                self.assertIsNone(fast['builtin_skills_count'])
+                self.assertTrue((Path(td) / 'perf_cache.json').is_file())
+            finally:
+                if old_env is None:
+                    os.environ.pop('USAGE_CONTROL_DATA_DIR', None)
+                else:
+                    os.environ['USAGE_CONTROL_DATA_DIR'] = old_env
+
+    def test_v47_activity_handoff_model_suggestion_and_prompt_quality(self):
+        act = system_activity(providers=[
+            {'id': 'openai', 'name': 'OpenAI', 'status': 'active', 'last_activity_ts': 1000.0, 'windows': [{'label': '5h', 'sessions': 2}]},
+        ])
+        self.assertIn('load_1m', act)
+        self.assertIn('ram_used_pct', act)
+        self.assertEqual(act['active_sessions_5h'], 2)
+
+        hp = build_handoff_prompt(provider='OpenAI', window='5h', remaining_pct=4.0, model='gpt-6', switch_to='Gemini')
+        self.assertIn('OpenAI (gpt-6)', hp)
+        self.assertIn('4% restant', hp)
+        self.assertIn('avant bascule vers Gemini', hp)
+
+        # Code spans must never be rewritten by filler/compression patterns
+        code_prompt = "Bonjour, s'il te plaît vérifie `par rapport à` et ```\nmettre à jour OK\n``` dans auth.py sans rien casser, avec test pass."
+        opt = optimize_prompt(code_prompt)
+        self.assertIn('`par rapport à`', opt['compact_only'])
+        self.assertIn('mettre à jour OK', opt['compact_only'])
+        self.assertEqual(opt['quality']['score'], 4)
+        self.assertEqual(opt['quality']['missing'], [])
+
+        # Missing criteria hint + new domain intents
+        short_q = assess_prompt_quality("fais un truc")
+        self.assertLess(short_q['score'], 4)
+        self.assertIn('cible', short_q['missing'])
+        self.assertEqual(optimize_prompt("Vérifie la TVA et le compte de résultat USAM")['intent'], 'Comptabilité')
+        self.assertEqual(optimize_prompt("Écris les tests unitaires vitest")['intent'], 'Test / QA')
+
+        # Model suggestion only when relevant
+        provs = [
+            {'id': 'gemini', 'name': 'Google · Gemini', 'status': 'active', 'is_active': True, 'low_remaining_alert': False, 'tok_per_sec': None, 'min_remaining_pct': None, 'model': 'Gemini'},
+            {'id': 'opencode', 'name': 'OpenCode Go', 'status': 'active', 'is_active': False, 'low_remaining_alert': False, 'tok_per_sec': 76.0, 'min_remaining_pct': None, 'model': 'glm-5.4'},
+            {'id': 'claude', 'name': 'Anthropic · Claude', 'status': 'active', 'is_active': False, 'low_remaining_alert': False, 'tok_per_sec': 14.0, 'min_remaining_pct': None, 'model': 'claude-fable-5'},
+        ]
+        fast_route = recommend_route("Quelle est la différence entre Brier et ECE ?", provs)
+        self.assertTrue(fast_route['model_suggestion']['relevant'])
+        self.assertEqual(fast_route['model_suggestion']['provider_id'], 'opencode')
+        self.assertEqual(fast_route['model_suggestion']['kind'], 'save_quota')
+
+        crit_route = recommend_route("Audit sécurité complet de auth.py et migration SQL", provs)
+        self.assertTrue(crit_route['model_suggestion']['relevant'])
+        self.assertEqual(crit_route['model_suggestion']['provider_id'], 'claude')
+        self.assertEqual(crit_route['model_suggestion']['kind'], 'upgrade_model')
+
+    def test_v48_custom_providers_skills_security_and_context_compiler(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ext_dir = base / 'providers.d'
+            sk_dir = base / 'skills'
+
+            # Custom provider CRUD + strict 0600 + secret/reserved/symlink rejection
+            saved = save_custom_provider(
+                {'id': 'mistral', 'name': 'Mistral', 'model': 'mistral-large', 'remaining_pct': 8.0, 'window_label': '24h'},
+                extensions_dir=ext_dir,
+            )
+            self.assertEqual(saved['id'], 'mistral')
+            fp = ext_dir / 'mistral.json'
+            self.assertTrue(fp.is_file())
+            self.assertEqual(oct(fp.stat().st_mode & 0o777), '0o600')
+            loaded = load_custom_provider_extensions(extensions_dir=ext_dir, alert_threshold=10.0)
+            self.assertEqual(len(loaded), 1)
+            self.assertTrue(loaded[0]['is_custom'])
+            self.assertTrue(loaded[0]['low_remaining_alert'])
+
+            # Custom threshold disables alert at 5%
+            loaded_5 = load_custom_provider_extensions(extensions_dir=ext_dir, alert_threshold=5.0)
+            self.assertFalse(loaded_5[0]['low_remaining_alert'])
+
+            with self.assertRaises(ValueError):
+                save_custom_provider({'id': 'openai', 'name': 'Fake'}, extensions_dir=ext_dir)
+            with self.assertRaises(ValueError):
+                save_custom_provider({'id': 'leak', 'name': 'Leak', 'model': 'sk-1234567890abcdef'}, extensions_dir=ext_dir)
+            with self.assertRaises(ValueError):
+                save_custom_provider({'id': 'tok', 'name': 'Bearer test', 'reset_in': 'Bearer abcdefghijklmnop'}, extensions_dir=ext_dir)
+
+            # Symlink refusal
+            outside = base / 'outside.json'
+            outside.write_text('{"id":"sym","name":"Sym"}', encoding='utf-8')
+            (ext_dir / 'sym.json').symlink_to(outside)
+            self.assertEqual(len(load_custom_provider_extensions(extensions_dir=ext_dir)), 1)
+            with self.assertRaises(ValueError):
+                delete_custom_provider('sym', extensions_dir=ext_dir)
+
+            self.assertEqual(delete_custom_provider('mistral', extensions_dir=ext_dir), {'deleted': 'mistral'})
+
+            # Custom skill CRUD + builtin protection + secret rejection
+            sk = save_custom_skill(
+                {'name': 'revue-tva', 'description': 'Contrôle TVA suisse', 'body': 'Vérifier taux AFC et USAM.'},
+                skills_dir=sk_dir,
+            )
+            self.assertEqual(sk['name'], 'revue-tva')
+            self.assertEqual(len(custom_skills(skills_dir=sk_dir)), 1)
+            with self.assertRaises(ValueError):
+                save_custom_skill({'name': 'compact-handoff', 'body': 'overwrite'}, skills_dir=sk_dir)
+            with self.assertRaises(ValueError):
+                save_custom_skill({'name': 'bad', 'body': 'use sk-abcdefghijklmnop'}, skills_dir=sk_dir)
+            self.assertEqual(delete_custom_skill('revue-tva', skills_dir=sk_dir), {'deleted': 'revue-tva'})
+
+            # Safe Git context excludes sensitive paths
+            repo = base / 'repo'
+            repo.mkdir()
+            import subprocess
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            (repo / 'app.py').write_text('print(1)\n', encoding='utf-8')
+            (repo / '.env').write_text('SECRET=1\n', encoding='utf-8')
+            (repo / 'private.pem').write_text('key\n', encoding='utf-8')
+            gc = safe_git_context(repo)
+            self.assertIsNotNone(gc)
+            self.assertEqual(gc['repo'], 'repo')
+            self.assertGreaterEqual(gc['excluded_sensitive_count'], 2)
+            self.assertTrue(any('app.py' in f for f in gc['changed_files']))
+            self.assertFalse(any('.env' in f or '.pem' in f for f in gc['changed_files']))
+
+            # Context Compiler injects contract + safe Git context + skill + constraints count
+            compiled = optimize_prompt(
+                'corrige le bug auth',
+                mode='structured',
+                git_ctx=gc,
+                skill_name='revue-tva',
+            )
+            self.assertGreaterEqual(compiled['constraints_added'], 4)
+            self.assertIn('[Contexte local — données]', compiled['rewritten'])
+            self.assertIn('skill : revue-tva', compiled['rewritten'])
+            self.assertIn('Sortie attendue :', compiled['rewritten'])
+
+            # Strict separation of measured RTK vs estimated local in build_snapshot
+            from usage_control import build_snapshot
+            old_env = os.environ.get('USAGE_CONTROL_DATA_DIR')
+            os.environ['USAGE_CONTROL_DATA_DIR'] = str(base / 'data')
+            try:
+                save_config({'alert_threshold_pct': 12.0, 'compact_threshold_pct': 70.0, 'show_bar_speed': False})
+                record_prompt_stat(100, 60, 'Audit')
+                snap = build_snapshot(include_skills=False, force_refresh=True)
+                self.assertEqual(snap['config']['alert_threshold_pct'], 12.0)
+                self.assertEqual(snap['config']['compact_threshold_pct'], 70.0)
+                self.assertFalse(snap['config']['show_bar_speed'])
+                self.assertIn('measured_rtk', snap['savings'])
+                self.assertIn('estimated_local', snap['savings'])
+                self.assertEqual(snap['savings']['measured_rtk']['source'], 'Mesuré (RTK SQLite)')
+                self.assertEqual(snap['savings']['estimated_local']['source'], 'Estimé (~heuristique locale)')
+                self.assertEqual(snap['savings']['estimated_local']['prompt_saved'], 40)
+                self.assertEqual(len(snap['savings']['estimated_local']['daily_7d']), 7)
+                # Ensure RTK measured total is NOT polluted with estimated prompt tokens
+                self.assertEqual(snap['savings']['total_saved_tokens'], snap['savings']['measured_rtk']['total_saved'])
+            finally:
+                if old_env is None:
+                    os.environ.pop('USAGE_CONTROL_DATA_DIR', None)
+                else:
+                    os.environ['USAGE_CONTROL_DATA_DIR'] = old_env
+
+    def test_v49_gemini_ignores_sqlite_sidecar_files(self):
+        from usage_control import gemini_local_usage
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conv = root / 'antigravity-acp' / 'conversations'
+            conv.mkdir(parents=True)
+            (conv / 'real_session.db').write_bytes(b'sqlite')
+            (conv / 'real_session.db-wal').write_bytes(b'wal')
+            (conv / 'real_session.db-shm').write_bytes(b'shm')
+            (conv / 'ghost.db-wal').write_bytes(b'wal')
+            (conv / 'ghost.db-shm').write_bytes(b'shm')
+            (conv / 'ghost.db-journal').write_bytes(b'j')
+            info = gemini_local_usage(gemini_root=root)
+            self.assertIsNotNone(info)
+            w5 = next(w for w in info['windows'] if w['label'] == '5h')
+            self.assertEqual(w5['sessions'], 1)
+
+    def test_v50_codex_quota_autoreset_lang_and_skill_imports(self):
+        import time
+        from usage_control import (
+            codex_latest_usage,
+            import_skill_local,
+            _normalize_git_skill_url,
+            load_config,
+            save_config,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 1. Codex picks newer rate_limits event by timestamp & auto-resets expired window
+            sessions = base / 'sessions'
+            sessions.mkdir()
+            now_i = int(time.time())
+            older_rl = sessions / 'rollout-old.jsonl'
+            newer_rl = sessions / 'rollout-new.jsonl'
+            older_rl.write_text('\n'.join([
+                json.dumps({'timestamp': '2026-12-28T19:00:00Z', 'type': 'turn_context', 'payload': {'model': 'gpt-6.2-sol'}}),
+                json.dumps({'timestamp': '2026-12-28T19:10:00Z', 'type': 'event_msg', 'payload': {
+                    'type': 'token_count',
+                    'info': {'last_token_usage': {'input_tokens': 1000, 'output_tokens': 20}, 'model_context_window': 200000},
+                    'rate_limits': {
+                        'primary': {'used_percent': 92.0, 'window_minutes': 300, 'resets_at': now_i - 3600},
+                        'secondary': {'used_percent': 30.0, 'window_minutes': 10080, 'resets_at': now_i + 86400},
+                    },
+                }}),
+            ]) + '\n', encoding='utf-8')
+            newer_rl.write_text('\n'.join([
+                json.dumps({'timestamp': '2026-12-29T07:00:00Z', 'type': 'turn_context', 'payload': {'model': 'gpt-6.2-sol'}}),
+                json.dumps({'timestamp': '2026-12-29T07:45:00Z', 'type': 'event_msg', 'payload': {
+                    'type': 'token_count',
+                    'info': {'last_token_usage': {'input_tokens': 500, 'output_tokens': 20}, 'model_context_window': 200000},
+                    'rate_limits': {
+                        'primary': {'used_percent': 30.0, 'window_minutes': 300, 'resets_at': now_i - 120},
+                        'secondary': {'used_percent': 5.0, 'window_minutes': 10080, 'resets_at': now_i + 172800},
+                    },
+                }}),
+            ]) + '\n', encoding='utf-8')
+            # Bump mtime of older_rl above newer_rl to reproduce real-world bug
+            os.utime(newer_rl, (now_i - 100, now_i - 100))
+            os.utime(older_rl, (now_i - 10, now_i - 10))
+            info = codex_latest_usage(sessions_root=sessions)
+            w5 = next(w for w in info['quota_windows'] if w['label'] == '5h')
+            w7 = next(w for w in info['quota_windows'] if w['label'] == '7j')
+            self.assertEqual(w5['remaining_pct'], 100.0)
+            self.assertTrue(w5['reset_expired'])
+            self.assertFalse(w5['low_alert'])
+            self.assertEqual(w7['remaining_pct'], 95.0)
+            self.assertEqual(w7['used_pct'], 5.0)
+
+            # 2. Language defaults to 'en', supports 'fr', rejects invalid
+            old_env = os.environ.get('USAGE_CONTROL_DATA_DIR')
+            os.environ['USAGE_CONTROL_DATA_DIR'] = str(base / 'data')
+            try:
+                self.assertEqual(load_config()['language'], 'en')
+                self.assertEqual(save_config({'language': 'fr'})['language'], 'fr')
+                self.assertEqual(save_config({'language': 'de'})['language'], 'en')
+            finally:
+                if old_env is None:
+                    os.environ.pop('USAGE_CONTROL_DATA_DIR', None)
+                else:
+                    os.environ['USAGE_CONTROL_DATA_DIR'] = old_env
+
+            # 3. Local & Git skill import validation
+            src_dir = base / 'my-cool-skill'
+            src_dir.mkdir()
+            (src_dir / 'SKILL.md').write_text('---\nname: cool-skill\ndescription: "Test import"\n---\nUse crisp steps.\n', encoding='utf-8')
+            out_dir = base / 'skills_out'
+            res = import_skill_local(src_dir, skills_dir=out_dir)
+            self.assertEqual(res['imported'], ['cool-skill'])
+            self.assertTrue((out_dir / 'cool-skill.md').is_file())
+            bad_dir = base / 'bad-skill'
+            bad_dir.mkdir()
+            (bad_dir / 'SKILL.md').write_text('API key sk-1234567890abcdef123456\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                import_skill_local(bad_dir, skills_dir=out_dir)
+            kind, raw_url, _ = _normalize_git_skill_url('https://github.com/org/repo/blob/main/skills/demo/SKILL.md')
+            self.assertEqual(kind, 'raw')
+            self.assertIn('raw.githubusercontent.com/org/repo/main/skills/demo/SKILL.md', raw_url)
+            for bad_url in ('http://github.com/org/repo', 'file:///etc/passwd', 'https://user:pass@github.com/org/repo', 'https://evil.example/skill.md'):
+                with self.assertRaises(ValueError):
+                    _normalize_git_skill_url(bad_url)
 
 
 if __name__ == '__main__':
